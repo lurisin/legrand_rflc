@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any, Final
 
 from homeassistant.components.light import (
@@ -166,7 +166,7 @@ class _Switch(LightEntity):
         """Send a command and wait for the hub's reply, but not forever.
 
         Fail at once with not_connected when the hub is not connected and
-        authenticated, or when the connection drops while waiting.
+        authenticated, or when the connection drops while sending or waiting.
         """
         hub = self._hub
         if not hub.authenticated:
@@ -192,22 +192,30 @@ class _Switch(LightEntity):
             else:
                 result.set_result(None)
 
-        try:
-            cancel = await hub.handle_send(handle, message)
-        except OSError as err:  # NotConnectedError, or what the socket stored
-            raise self._not_connected() from err
+        # In flight from before the send: the connection can drop while
+        # handle_send() is still in drain(), which then returns normally.
         self._commands.add(result)
+        cancel: Callable[[], None] | None = None
         try:
-            await asyncio.wait_for(result, COMMAND_TIMEOUT)
-        except TimeoutError as err:
-            raise HomeAssistantError(
-                translation_domain=DOMAIN,
-                translation_key="command_timeout",
-                translation_placeholders={"entity": self.entity_id or ""},
-            ) from err
+            try:
+                cancel = await hub.handle_send(handle, message)
+            except OSError as err:  # NotConnectedError, or what the socket stored
+                raise self._not_connected() from err
+            try:
+                await asyncio.wait_for(result, COMMAND_TIMEOUT)
+            except TimeoutError as err:
+                raise HomeAssistantError(
+                    translation_domain=DOMAIN,
+                    translation_key="command_timeout",
+                    translation_placeholders={"entity": self.entity_id or ""},
+                ) from err
         finally:
             self._commands.discard(result)
-            cancel()
+            if cancel is not None:
+                cancel()
+            if result.done() and not result.cancelled():
+                # Retrieved: _on_disconnected may have failed it unawaited.
+                result.exception()
 
     async def _async_switch(self, power: bool) -> None:
         """Send on/off command and await hub response."""

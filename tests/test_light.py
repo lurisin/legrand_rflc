@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
 from collections.abc import Mapping
 from pathlib import Path
@@ -363,6 +364,39 @@ async def test_command_in_flight_fails_on_disconnect(
         await asyncio.wait_for(command, 1.0)
     assert exc_info.value.translation_key == "not_connected"
     assert hass.states.get("light.kitchen").state == STATE_UNAVAILABLE
+
+
+async def test_command_failing_after_disconnect_leaves_nothing_unretrieved(
+    hass: HomeAssistant,
+    setup_lights: MockHub,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A send that raises after the disconnect handler failed the command.
+
+    The disconnect fails the command's future while handle_send() is still
+    running; handle_send() then raises. The command reports not_connected
+    and the future's own exception is retrieved, not logged by asyncio.
+    """
+    hub = setup_lights
+    respond = hub._respond
+
+    async def drop_then_fail(_id: int, message: dict) -> None:
+        if message.get(hub.SERVICE) == "SetZoneProperties":
+            await hub.disconnect()
+            raise ConnectionResetError("Connection lost")
+        await respond(_id, message)
+
+    hub._respond = drop_then_fail
+
+    with pytest.raises(HomeAssistantError) as exc_info:
+        await _entity(hass, "light.kitchen").async_turn_on()
+    translation_key = exc_info.value.translation_key
+    # Its traceback keeps the command's frame, and so the future, alive.
+    del exc_info
+    gc.collect()
+
+    assert translation_key == "not_connected"
+    assert "exception was never retrieved" not in caplog.text
 
 
 # ---- Zone reports ----

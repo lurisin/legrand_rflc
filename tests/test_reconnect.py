@@ -289,6 +289,47 @@ async def test_command_in_flight_fails_when_the_connection_drops(
     assert pending_reply_handlers(hub) == []
 
 
+async def test_command_still_sending_fails_when_the_connection_drops(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """A drop while handle_send() waits in drain() fails the command at once.
+
+    A paused writer (send buffer above the high-water mark) waits in
+    drain(). When the connection then closes cleanly, connection_lost(None)
+    lets drain() return normally: after the loop has dropped the reply
+    handler and emitted EVENT_DISCONNECTED.
+    """
+    emulator = emulated_setup.emulator
+    hub = emulated_setup.hub
+    emulator.hold_replies(
+        lambda _conn, request: request.get("Service") == "SetZoneProperties"
+    )
+    in_drain = asyncio.Event()
+    release = asyncio.Event()
+
+    async def paused_drain() -> None:
+        in_drain.set()
+        await release.wait()
+
+    with patch.object(hub._writer, "drain", paused_drain):  # noqa: SLF001
+        call = asyncio.create_task(emulated_setup.entity(2).async_turn_off())
+        await asyncio.wait_for(in_drain.wait(), 1.0)
+        async with emulator.offline():
+            await emulated_setup.wait_until(
+                lambda: emulated_setup.state(2) == STATE_UNAVAILABLE,
+                what="light unavailable",
+            )
+            start = _now()
+            release.set()  # connection_lost(None) wakes the paused writer
+            with pytest.raises(HomeAssistantError) as error:
+                await call
+            elapsed = _now() - start
+
+    assert elapsed < SCALED_COMMAND_TIMEOUT / 2, f"failed after {elapsed:.3f} s"
+    assert error.value.translation_key == "not_connected"
+    assert _reply_handlers(hub) == []
+
+
 async def test_command_on_a_socket_error_fails_not_connected(
     hass: HomeAssistant, emulated_setup: EmulatedIntegration
 ) -> None:
