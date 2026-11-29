@@ -27,6 +27,10 @@ REFRESH_RETRY: Final = 10.0
 # proof is the first BroadcastDiagnostics: 61-120 s after the hub's timer
 # task starts, more when a tick first tries to sync (Sources/Event_Task.c:
 # 572-587, 642-643, 2562-2565). The cap must stay well above two minutes.
+# An unsynced hub makes up to 4 sync tries before each tick's broadcasts,
+# each resolving the time servers' names up to 3 times (Sources/
+# Event_Task.c:578, Includes/defines.h:325); when those get no answer the
+# first counters (R4) can come after the cap, and the verdict is "unknown".
 VERDICT_CAP: Final = 210.0
 
 # Seconds to wait for the hub to show a zone on (Power true) after a

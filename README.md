@@ -217,7 +217,7 @@ How long it takes:
 
 - An announced restart (R1) is known as soon as the hub accepts the connection again.
 - If the hub's clock was set before the restart but the hub has no internet after it, the hub's reply about its clock (R2) shows the restart within seconds.
-- If the hub had no internet before the restart either, its clock proves nothing; the proof is its memory counters (R4), in its first memory broadcast after the restart, one to two minutes after it starts. If the last session saw no such broadcast, the verdict is "unknown" at the limit below.
+- If the hub had no internet before the restart either, its clock proves nothing; the proof is its memory counters (R4), in its first memory broadcast after the restart, one to two minutes after it starts, or later when the hub's name lookups get no answer (it tries to set its clock before each broadcast). If the last session saw no such broadcast, or the proof comes after the limit below, the verdict is "unknown".
 - With internet, the hub sets its clock as it starts, so the proof is its first diagnostics broadcast after the restart (R3), one to two minutes after it starts: count **2 to 3 minutes after the restart**.
 - If nothing decides within **210 seconds** of the reconnection, the verdict is "unknown".
 
@@ -227,7 +227,7 @@ Only a "restarted" verdict makes the integration send anything. In every other c
 
 - A zone that Home Assistant shows off, or whose report is anything but the state after a restart (on at any level, or a dimmer off at a level other than 100%), is shown as the hub reports it, at once.
 - A zone that Home Assistant shows **on** and that the hub reports off (at 100% for a dimmer) is **held**: Home Assistant keeps showing it on until the verdict, for at most 210 seconds.
-  - **Restarted:** the integration re-asserts the zone. It sends "on", with the dimmer's last level as the hub reported it, one zone at a time and once, and waits up to 10 seconds for the hub to show the zone on. A lamp that is already on does not change, and the hub knows its state again, so a later "off" really turns it off. Zones that Home Assistant showed off get no command.
+  - **Restarted:** the integration re-asserts the zone. It sends "on", with the dimmer's last level as the hub reported it, one zone at a time and once, and waits up to 10 seconds for the hub to show the zone on. A lamp that is already on should not change (not verified: the switch and dimmer firmware is not available), it ramps at the hub's default rate, and the hub knows its state again, so a later "off" really turns it off. Zones that Home Assistant showed off get no command.
   - **Not restarted:** the hub's report wins (someone switched the lamp off at the wall during the outage), and the zone is shown off.
   - **Unknown:** the hub's report wins and a warning is logged. If a proof of a restart comes later, nothing is sent; another warning lists the zones that were shown off and may still be on.
 - Newer information ends a hold at once and wins: a wall switch, All On / All Off, or a command from Home Assistant for that zone.
@@ -248,7 +248,7 @@ An "off" for a held zone, for one whose re-assert is still pending, or, after a 
 
 ### Where to see it
 
-The hub device has a diagnostic sensor, **Last restart**: when the hub's current boot started, as estimated from the hub's clock or from its first clock sync after the boot. It is unknown until the hub has sent one of them; when the hub's clock is synced, that is its first diagnostics broadcast after Home Assistant connects or the hub restarts, up to two minutes later. Its attributes:
+The hub device has a diagnostic sensor, **Last restart**: when the hub's current boot started, as estimated from the hub's clock or from its first clock sync after the boot (within about a minute when that sync came from the hub's fallback time source, which has no seconds). It is unknown until the hub has sent one of them; when the hub's clock is synced, that is its first diagnostics broadcast after Home Assistant connects or the hub restarts, up to two minutes later. Its attributes:
 
 | Attribute | Meaning |
 |-----------|---------|

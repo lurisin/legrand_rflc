@@ -449,7 +449,10 @@ def boot_estimate(
       DST_SHIFT).
     * Otherwise firstSystemTime, if nonzero: the first sync of the boot, UTC
       (Sources/Event_Task.c:1047-1051), about 1 s after the timer task starts
-      with internet (Sources/Event_Task.c:2608-2612), or later.
+      with internet (Sources/Event_Task.c:2608-2612), or later. When SNTP
+      fails (20 s, Includes/defines.h:387) the NIST fallback sets the clock
+      with the seconds at 0 (Sources/Event_Task.c:728, 907-914), so it can
+      be off by up to a minute.
     * Otherwise None (never 1970).
     """
     if marker.current_time is not None and marker.current_time < VALID_TIME_MIN:
