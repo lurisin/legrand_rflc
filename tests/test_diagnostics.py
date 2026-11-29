@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -147,3 +148,51 @@ async def test_diagnostics_hub_lost_during_queries(hass: HomeAssistant) -> None:
     diag = await async_get_config_entry_diagnostics(hass, _entry(hass, hub))
 
     assert [zone["zid"] for zone in diag["zones"]] == [0]
+
+
+def _no_reply(hub: MockHub, unanswered: Callable[[dict], bool]) -> None:
+    """Make the hub never reply to the messages that unanswered selects."""
+    respond = hub._respond
+
+    async def respond_unless(_id: int, message: dict) -> None:
+        if not unanswered(message):
+            await respond(_id, message)
+
+    hub._respond = respond_unless
+
+
+async def test_diagnostics_zone_list_timeout_leaves_no_reply_handler(
+    hass: HomeAssistant, scaled_timeouts: None
+) -> None:
+    """No ListZones reply: no zones, and its reply handler is removed."""
+    hub = MockHub(zones=[make_zone(0, "Living Room", "Dimmer", True, 75)])
+    _no_reply(hub, lambda message: message.get("Service") == "ListZones")
+
+    diag = await async_get_config_entry_diagnostics(hass, _entry(hass, hub))
+
+    assert "zones" not in diag
+    assert hub.pending_replies() == []
+
+
+async def test_diagnostics_zone_timeout_leaves_no_reply_handler(
+    hass: HomeAssistant, scaled_timeouts: None
+) -> None:
+    """No report for a zone: no properties, and its reply handler is removed."""
+    zones = [
+        make_zone(0, "Living Room", "Dimmer", True, 75),
+        make_zone(1, "Kitchen", "Switch", False),
+    ]
+    hub = MockHub(zones=zones)
+    _no_reply(
+        hub,
+        lambda message: message.get("Service") == "ReportZoneProperties"
+        and message.get("ZID") == 1,
+    )
+
+    diag = await async_get_config_entry_diagnostics(hass, _entry(hass, hub))
+
+    assert diag["zones"] == [
+        {"zid": 0, "properties": zones[0]["properties"]},
+        {"zid": 1, "properties": {}},
+    ]
+    assert hub.pending_replies() == []
