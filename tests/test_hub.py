@@ -252,3 +252,36 @@ async def test_drop_replies_keeps_other_handlers() -> None:
 
     assert sorted(hub._handlers) == [hub.EVENT_BROADCAST, hub.EVENT_PING]
     replies.assert_not_awaited()
+
+
+# ---- Frames that are not JSON objects ----
+
+
+@pytest.mark.parametrize(
+    "frame",
+    [
+        # The [SETKEY] padding (Sources/Socket_Task.c:2794, Includes/typedefs.h:92).
+        b"123456789012345678901234",
+        b"null",
+        b'"ID"',
+        b"[1, 2]",
+        b"1.5",
+    ],
+)
+async def test_frame_that_is_not_an_object_is_ignored(
+    caplog: pytest.LogCaptureFixture, frame: bytes
+) -> None:
+    """Valid JSON that is not an object is logged and reaches no handler."""
+    hub = Hub()
+    handler = AsyncMock()
+    hub.on(hub.EVENT_BROADCAST, handler).on("ID:1", handler)
+
+    await hub.unwrap(frame)
+
+    handler.assert_not_awaited()
+    warnings = [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == HUB_LOGGER and r.levelno == logging.WARNING
+    ]
+    assert warnings == [f"ignoring a frame that is not a JSON object: {frame.decode()}"]

@@ -21,6 +21,9 @@
 #   ETIMEDOUT, which has an errno, as an OSError), and logs connect errors
 #   with host and port;
 #   correct the AppContextId comment;
+#   Receiver.unwrap logs and ignores a frame whose JSON is not an object
+#   (the [SETKEY] padding decodes as an integer, and receive() raised
+#   TypeError, which ended loop());
 #   otherwise vendored as-is to resolve PyPI install failures
 
 """asyncio (aio) Legrand Adorne LC7001 Hub interface.
@@ -390,6 +393,14 @@ class Receiver(_Sender):
                 "except json.JSONDecodeError: %s %s", error, _redact_frame(frame)
             )
         else:
+            if not isinstance(message, dict):
+                # receive() reads keys: an integer, such as the [SETKEY]
+                # padding, would raise TypeError and end loop().
+                _logger.warning(
+                    "ignoring a frame that is not a JSON object: %s",
+                    _redact_frame(frame),
+                )
+                return
             await self.receive(message)
 
     async def session(self):

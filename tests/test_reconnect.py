@@ -21,7 +21,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 
 from custom_components.legrand_rflc.const import REFRESH_RETRY
-from custom_components.legrand_rflc.hub import Hub
+from custom_components.legrand_rflc.hub import Hub, hash_password
 
 from .conftest import (
     EMULATED_HOST,
@@ -32,7 +32,7 @@ from .conftest import (
     EmulatedIntegration,
     pending_reply_handlers,
 )
-from .lc7001_emulator import LC7001Emulator
+from .lc7001_emulator import AUTH_SETKEY, SETKEY_PADDING, LC7001Emulator
 
 HUB_LOGGER = "custom_components.legrand_rflc.hub"
 RECONCILE_LOGGER = "custom_components.legrand_rflc.reconcile"
@@ -107,6 +107,55 @@ async def test_failing_handler_does_not_end_the_loop(
         assert hub.connected and hub.authenticated
         assert len(lc7001.connections) == 1
         assert "handler for Service:ping failed" in _messages(caplog, HUB_LOGGER)
+
+
+async def test_setkey_padding_does_not_end_the_loop(
+    socket_enabled: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    """[SETKEY] mode: the padding after the MAC is not a JSON object.
+
+    The firmware sends "[SETKEY]", the MAC JSON and a NUL-terminated
+    padding of digits (Sources/Socket_Task.c:2794, Includes/typedefs.h:92),
+    which decodes as an integer. It is logged and ignored: the Keys reply
+    that follows authenticates the Hub, and reading goes on.
+    """
+    emulator = LC7001Emulator(auth=AUTH_SETKEY)
+    await emulator.start()
+    hub = Hub(
+        EMULATED_HOST,
+        port=emulator.port,
+        key=hash_password(b"secret"),
+        read_timeout=HUB_READ_TIMEOUT,
+        loop_timeout=HUB_LOOP_TIMEOUT,
+    )
+    authenticated = asyncio.Event()
+    pings: list[dict] = []
+
+    async def on_authenticated(*_args: object) -> None:
+        authenticated.set()
+
+    async def on_ping(message: dict) -> None:
+        pings.append(message)
+
+    hub.on(hub.EVENT_AUTHENTICATED, on_authenticated).on(hub.EVENT_PING, on_ping)
+    task = asyncio.create_task(hub.loop())
+    try:
+        await asyncio.wait_for(authenticated.wait(), 2.0)
+        await emulator.wait_for(lambda: len(pings) >= 2, what="two pings")
+
+        assert not task.done()
+        assert hub.connected and hub.authenticated
+        assert len(emulator.connections) == 1
+        assert emulator.key == hash_password(b"secret")
+        assert _messages(caplog, HUB_LOGGER) == [
+            "ignoring a frame that is not a JSON object: "
+            + SETKEY_PADDING[:-1].decode()
+        ]
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        await emulator.stop()
 
 
 async def test_pending_replies_are_dropped_on_disconnect(
