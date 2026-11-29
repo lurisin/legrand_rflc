@@ -1854,6 +1854,11 @@ async def test_second_restart_after_a_settled_zone_is_reasserted(
     warnings = _restart_warnings(caplog)
     assert len(warnings) == 1, warnings
     assert warnings[0].endswith(f"re-asserted: {', '.join(ids)}; failed: none")
+    # The sensor shows the newest boot.
+    info = _reconciler(emulated).restart_info
+    assert info.boot_estimate == datetime.fromtimestamp(
+        emulator.first_system_time, tz=UTC
+    )
 
 
 async def test_second_restart_the_dropped_session_cannot_prove(

@@ -202,6 +202,8 @@ class _Judge:
     """
 
     marker: reboot.Marker
+    # The number of that session (_Session.number).
+    number: int
     verdict: str | None = None
     tier: str | None = None
 
@@ -216,6 +218,8 @@ class _Report:
     """
 
     tier: str | None
+    # The number of the session that found it (_Session.number).
+    number: int
     reasserted: list[str] = field(default_factory=list)
     failed: list[str] = field(default_factory=list)
 
@@ -226,6 +230,9 @@ class _Session:
 
     candidate: reboot.Marker
     zones: dict[int, str]
+    # Counts the authentications of this Reconciler: later sessions have
+    # higher numbers.
+    number: int
     # The verdict against the baseline.
     verdict: str | None = None
     tier: str | None = None
@@ -297,8 +304,9 @@ class Reconciler:
         # HA settled the zone (a report applied, a Power broadcast, an HA
         # command, a re-assert confirmed); cleared once a session is
         # reconciled.
-        self._settled: dict[int, reboot.Marker] = {}
+        self._settled: dict[int, tuple[reboot.Marker, int]] = {}
         self._report: _Report | None = None
+        self._sessions = 0
         # After "unknown" at the cap: (old baseline, entity ids whose
         # report was applied at the cap) for a late proof.
         self._late: tuple[reboot.Marker, list[str]] | None = None
@@ -546,7 +554,7 @@ class Reconciler:
     def _settle(self, zid: int) -> None:
         """HA has settled zone zid in this unreconciled session."""
         if (session := self._session) is not None:
-            self._settled[zid] = session.candidate
+            self._settled[zid] = (session.candidate, session.number)
 
     @staticmethod
     def _release(session: _Session, zid: int) -> None:
@@ -610,16 +618,18 @@ class Reconciler:
             self._refine_boot_estimate(self._baseline)
             return
         self._trusted = False
+        self._sessions += 1
         self._session = session = _Session(
             candidate=self._candidate,
             zones=dict.fromkeys(self._entities, _NEW),
+            number=self._sessions,
         )
         # One judge per session that settled zones and dropped.
-        by_marker: dict[int, _Judge] = {}
-        for zid, marker in self._settled.items():
+        by_number: dict[int, _Judge] = {}
+        for zid, (marker, number) in self._settled.items():
             if zid in session.zones:
-                if (judge := by_marker.get(id(marker))) is None:
-                    judge = by_marker[id(marker)] = _Judge(marker)
+                if (judge := by_number.get(number)) is None:
+                    judge = by_number[number] = _Judge(marker, number)
                     session.others.append(judge)
                 session.judges[zid] = judge
         self._waiting = set(self._entities)
@@ -639,7 +649,8 @@ class Reconciler:
                 # The reset after an announcement is unconditional: any
                 # later session is with a new boot, also for the zones
                 # settled in an earlier session.
-                for marker in (self._baseline, *self._settled.values()):
+                markers = [marker for marker, _number in self._settled.values()]
+                for marker in (self._baseline, *markers):
                     if marker is not None:
                         marker.announced_restart = True
             self._session = None
@@ -819,15 +830,21 @@ class Reconciler:
             self._cap_task.cancel()
             self._cap_task = None
 
-    def _restart_found(self, session: _Session, tier: str | None) -> None:
+    def _restart_found(
+        self, session: _Session, tier: str | None, since: int | None = None
+    ) -> None:
         """A "rebooted" verdict: report a new restart, or add to the last.
 
-        A restart found by a session that dropped before reporting it is
-        still the one this session finds against the same baseline: its
-        verdict line, detection time and boot estimate stay.
+        since: the number of the session after which the restart happened
+        (a judge's), None for the baseline. A restart found by a session
+        that dropped before reporting it is still the one found again
+        against the same baseline: its verdict line, detection time and
+        boot estimate stay. One proved after that session is a later
+        restart: it is the current boot, reported with the same WARNING.
         """
         host = self._hub.host()
-        if self._report is not None:
+        report = self._report
+        if report is not None and (since is None or since < report.number):
             _LOGGER.debug(
                 "%s: reconnection verdict: rebooted (tier %s), the restart "
                 "already found",
@@ -835,7 +852,12 @@ class Reconciler:
                 tier,
             )
             return
-        self._report = _Report(tier)
+        changes: dict[str, Any] = {}
+        if report is None:
+            self._report = _Report(tier, session.number)
+            changes = {"reasserted_zones": [], "failed_reasserts": []}
+        else:
+            report.tier, report.number = tier, session.number
         _LOGGER.info(
             "%s: reconnection verdict: %s (tier %s)", host, reboot.REBOOTED, tier
         )
@@ -843,9 +865,8 @@ class Reconciler:
             verdict=reboot.REBOOTED,
             tier=tier,
             detected_at=dt_util.utcnow(),
-            reasserted_zones=[],
-            failed_reasserts=[],
             boot_estimate=self._boot_estimate(session.candidate),
+            **changes,
         )
 
     def _judged(
@@ -860,7 +881,7 @@ class Reconciler:
             tier,
         )
         if verdict == reboot.REBOOTED:
-            self._restart_found(session, tier)
+            self._restart_found(session, tier, judge.number)
         self._decide_held(session, judge, verdict)
         self._maybe_cancel_cap(session)
         self._maybe_reconciled()
