@@ -958,6 +958,53 @@ async def test_off_during_a_reassert_reuses_its_confirmation(
     ]
 
 
+async def test_off_for_a_queued_reassert_is_on_then_off(
+    hass: HomeAssistant, emulated_rec: EmulatedIntegration
+) -> None:
+    """Off while the zone's re-assert waits behind another: on, then off.
+
+    The restarted hub believes the dimmer off, so a plain off would be
+    dropped as same-state. The command cancels the queued re-assert.
+    """
+    emulated = emulated_rec
+    emulator = emulated.emulator
+    await _first_session(emulated)
+    emulator.rf_broadcast_delay = 0.1  # keeps the first re-assert in flight
+    sent = _record_sends(emulated)
+    shown_on = _record_power_on(emulated, DIMMER_ON)
+    connection = await _reconnect_after(
+        emulated, lambda: emulator.reboot(internet=False)
+    )
+    await _wait_zones(emulated, {SWITCH_ON: REASSERTING, DIMMER_ON: QUEUED})
+
+    await _call_light(hass, SERVICE_TURN_OFF, emulated.entity_id(DIMMER_ON))
+    lamp = emulator.zones[DIMMER_ON]
+    await emulator.wait_for(lambda: not lamp.lamp_on, what="lamp off")
+    await _wait_reconciled(emulated)
+    emulator.rf_broadcast_delay = 0
+    await emulator.minute()
+
+    requests = _set_zone_requests(emulated, connection)
+    assert [p for z, p in requests if z == DIMMER_ON] == [
+        {"Power": True, "PowerLevel": LEVEL},
+        {"Power": False},
+    ]
+    off_sent = [
+        t
+        for t, message in sent
+        if message.get("Service") == "SetZoneProperties"
+        and message["ZID"] == DIMMER_ON
+        and message["PropertyList"] == {"Power": False}
+    ]
+    assert len(shown_on) >= 1 and len(off_sent) == 1
+    assert off_sent[0] > shown_on[0]
+    assert not lamp.lamp_on and not lamp.power
+    await emulated.wait_states({SWITCH_ON: STATE_ON, DIMMER_ON: STATE_OFF})
+    assert _reconciler(emulated).restart_info.reasserted_zones == [
+        emulated.entity_id(SWITCH_ON)
+    ]
+
+
 async def test_turn_on_during_a_hold_is_sent_and_ends_it(
     hass: HomeAssistant, emulated_setup: EmulatedIntegration
 ) -> None:
