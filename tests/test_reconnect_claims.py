@@ -41,6 +41,7 @@ from .conftest import (
     EMULATED_HOST,
     HUB_LOOP_TIMEOUT,
     HUB_READ_TIMEOUT,
+    MOCK_KEY_HEX,
     REFRESH_WAIT,
     SCALED_COMMAND_TIMEOUT,
     EmulatedIntegration,
@@ -449,3 +450,166 @@ async def test_f2_disconnect_during_refresh_applies_each_reply_to_its_zone(
     )
     await emulator.minute()
     await emulated_setup.wait_states(AFTER_OUTAGE, SLOW)
+
+
+# ---- F3: availability before re-authentication ----
+
+
+async def _held_reconnect(
+    emulated: EmulatedIntegration, snapshot: Any
+) -> tuple[Any, Any]:
+    """Drop, hold the next greeting, return a snapshot taken while held.
+
+    The snapshot is taken by an EVENT_CONNECTED handler registered after the
+    entities' handlers, then again a little later while still held.
+    """
+    emulator = emulated.emulator
+    hub = emulated.hub
+    seen: list[Any] = []
+
+    async def on_connected(*_args: object) -> None:
+        seen.append(snapshot())
+
+    hub.on(hub.EVENT_CONNECTED, on_connected)
+    emulator.hold_greeting = True
+    await emulator.drop()
+    await emulated.wait_until(lambda: seen, 2.0, "EVENT_CONNECTED")
+    await asyncio.sleep(0.05)
+    later = snapshot()
+    hub.off(hub.EVENT_CONNECTED, on_connected)
+    return seen[0], later
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="F3: _authenticated is not reset, lights are available before auth",
+)
+async def test_f3_lights_unavailable_until_reauthenticated(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """Between the TCP connect and the re-authentication lights are unavailable.
+
+    a574b66: EVENT_CONNECTED writes the entities' state with available =
+    connected and the stale authenticated flag, so HA shows the cached
+    on/off states before the hub has authenticated the connection.
+    """
+    emulator = emulated_setup.emulator
+    at_connect, while_held = await _held_reconnect(
+        emulated_setup, emulated_setup.states
+    )
+    emulator.release_greeting()
+    await emulated_setup.wait_hub_event("authenticated", 2)
+    assert at_connect == UNAVAILABLE
+    assert while_held == UNAVAILABLE
+
+
+async def test_f3_sensors_unavailable_until_reauthenticated(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """The hub sensors are not shown available before re-authentication.
+
+    Passes on a574b66: the sensors write their state on EVENT_DISCONNECTED
+    only, so they stay unavailable through the window even though their
+    available property is already True.
+    """
+    emulator = emulated_setup.emulator
+    await emulator.minute()
+    at_connect, while_held = await _held_reconnect(
+        emulated_setup, emulated_setup.sensor_states
+    )
+    emulator.release_greeting()
+    await emulated_setup.wait_hub_event("authenticated", 2)
+    assert at_connect and set(at_connect.values()) == {STATE_UNAVAILABLE}
+    assert set(while_held.values()) == {STATE_UNAVAILABLE}
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="F3: broadcast sensors stay unavailable after re-authentication",
+)
+async def test_f3_sensors_available_again_after_reauthentication(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """Once re-authenticated, every hub sensor is available again.
+
+    a574b66: the sensors fed by BroadcastMemory/BroadcastDiagnostics
+    (free memory, connected clients, firmware version, password exempt)
+    write no state on (re)authentication, so they stay unavailable until
+    the hub's next minute broadcast, up to a minute later.
+    """
+    emulator = emulated_setup.emulator
+    await emulator.minute()
+    await emulated_setup.wait_until(
+        lambda: "unknown" not in emulated_setup.sensor_states().values()
+    )
+    conn, _t_auth = await _reconnect(emulated_setup)
+    # Let the slow refresh of a574b66 finish so only the sensors are judged.
+    await emulator.wait_request(
+        "ReportZoneProperties", connection=conn.number, count=3, timeout=SLOW
+    )
+    await emulated_setup.wait_until(
+        lambda: emulated_setup.sensor_states()[
+            "sensor.whole_house_lighting_controller_zone_count"
+        ]
+        != STATE_UNAVAILABLE,
+        SLOW,
+    )
+    states = emulated_setup.sensor_states()
+    unavailable = sorted(k for k, v in states.items() if v == STATE_UNAVAILABLE)
+    assert unavailable == []
+
+
+@pytest.mark.parametrize(
+    "emulator_options", [{"key": bytes.fromhex(MOCK_KEY_HEX)}]
+)
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="F3: a command before re-authentication is swallowed by the hub",
+)
+async def test_f3_no_request_reaches_hub_before_reauthentication(
+    hass: HomeAssistant, emulated: EmulatedIntegration
+) -> None:
+    """With a password, nothing is sent before the challenge response.
+
+    The LC7001 reads the challenge response with a sliding hex window
+    (Socket_Task.c ~2915-2960) and drops anything else, and it answers only
+    JSA_EVAL_WAIT_SEC (2 s) after the response, so the window is real.
+
+    a574b66: the light looks available (F3), an automation's command is
+    written before the challenge response, the hub swallows it and the
+    command times out.
+    """
+    await emulated.async_setup(key_hex=MOCK_KEY_HEX)
+    emulator = emulated.emulator
+    hub = emulated.hub
+    connected = asyncio.Event()
+
+    async def on_connected(*_args: object) -> None:
+        connected.set()
+
+    hub.on(hub.EVENT_CONNECTED, on_connected)
+    emulator.hold_greeting = True
+    await emulator.drop()
+    await asyncio.wait_for(connected.wait(), 2.0)
+    conn = await emulator.wait_connection(3)
+
+    call = asyncio.create_task(
+        _call_light(hass, SERVICE_TURN_OFF, emulated.entity_id(2))
+    )
+    await asyncio.sleep(SCALED_COMMAND_TIMEOUT / 4)
+    emulator.release_greeting()
+    with contextlib.suppress(HomeAssistantError):
+        await call
+    await emulated.wait_hub_event("authenticated", 2, SLOW)
+
+    swallowed = [
+        frame.raw
+        for frame in emulator.received
+        if frame.connection == conn.number
+        and frame.phase == "pre-auth"
+        and b"{" in frame.raw
+    ]
+    assert swallowed == []
