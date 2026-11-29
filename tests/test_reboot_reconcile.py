@@ -1210,6 +1210,64 @@ async def test_drop_during_a_reassert_keeps_the_baseline(
     assert emulator.zones[DIMMER_ON].power
 
 
+async def test_disconnect_cancels_the_verdict_cap(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """An undecided session's cap ends with the connection."""
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    await _first_session(emulated)
+    reconciler = _reconciler(emulated)
+    await _reconnect_after(emulated, emulator.reboot)  # with internet: undecided
+    await _wait_zones(emulated, {SWITCH_ON: HELD, DIMMER_ON: HELD})
+    cap = reconciler._cap_task  # noqa: SLF001
+    assert cap is not None and not cap.done()
+
+    disconnects = emulated.event_count("disconnected")
+    async with emulator.offline():
+        # Before any unload, which would cancel the entry's tasks anyway.
+        await emulated.wait_hub_event("disconnected", disconnects + 1)
+        await asyncio.sleep(0)
+        assert cap.cancelled()
+        assert reconciler._cap_task is None  # noqa: SLF001
+
+
+async def test_disconnect_cancels_the_reassert_worker(
+    hass: HomeAssistant,
+    emulated_setup: EmulatedIntegration,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A re-assert in flight ends with the connection; the next session's own."""
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    await _first_session(emulated)
+    reconciler = _reconciler(emulated)
+    emulator.rf_broadcast_delay = 0.1  # keeps the first re-assert in flight
+    await _reconnect_after(emulated, lambda: emulator.reboot(internet=False))
+    await _wait_zones(emulated, {SWITCH_ON: REASSERTING, DIMMER_ON: QUEUED})
+    worker = reconciler._worker_task  # noqa: SLF001
+    assert worker is not None and not worker.done()
+
+    disconnects = emulated.event_count("disconnected")
+
+    async def outage() -> None:
+        async with emulator.offline():
+            await emulated.wait_hub_event("disconnected", disconnects + 1)
+            await asyncio.sleep(0)
+            assert worker.cancelled()
+            assert reconciler._worker_task is None  # noqa: SLF001
+            emulator.rf_broadcast_delay = 0
+
+    number = await _reconnect_after(emulated, outage)
+    await _wait_reconciled(emulated)
+
+    # The switch's re-assert may have reached the hub before the drop.
+    zids = [z for z, _p in _set_zone_requests(emulated, number)]
+    assert zids.count(DIMMER_ON) == 1 and set(zids) <= set(ON_ZONES), zids
+    assert emulator.zones[DIMMER_ON].power
+    assert not any("re-assert failed" in m for m in _records(caplog, RECONCILE_LOGGER))
+
+
 async def test_unload_during_a_hold_schedules_nothing(
     hass: HomeAssistant, emulated_setup: EmulatedIntegration
 ) -> None:
