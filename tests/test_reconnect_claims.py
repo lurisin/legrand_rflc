@@ -613,3 +613,31 @@ async def test_f3_no_request_reaches_hub_before_reauthentication(
         and b"{" in frame.raw
     ]
     assert swallowed == []
+
+
+# ---- F4: the read timeout is logged as "OSError " ----
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="F4: TimeoutError is caught by except OSError and logged as 'OSError '",
+)
+async def test_f4_read_timeout_is_logged_as_timeout(
+    hass: HomeAssistant,
+    emulated_setup: EmulatedIntegration,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A hub that stops sending is logged as a read timeout.
+
+    a574b66: the only warning is "OSError " (empty text), because
+    TimeoutError is a subclass of OSError on Python >= 3.11 and the
+    except OSError branch comes first.
+    """
+    emulator = emulated_setup.emulator
+    emulator.silent = True
+    await emulated_setup.wait_hub_event("disconnected", 1, SLOW)
+    emulator.silent = False
+    warnings = _hub_warnings(caplog)
+    assert any("timeout" in message.lower() for message in warnings), warnings
+    assert all(message.strip() != "OSError" for message in warnings), warnings
