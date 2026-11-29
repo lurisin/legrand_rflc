@@ -1156,6 +1156,70 @@ async def test_wall_switch_during_a_hold_wins(
     ]
 
 
+async def test_reports_during_the_reasserts_change_nothing(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """Boot-default reports for zones being re-asserted: no state, no resend.
+
+    The switch's re-assert is in flight; a report the hub sent before it
+    (one a diagnostics download asked for, say) is read now: it is older
+    than the re-assert and not shown. The dimmer's re-assert is queued; a
+    second report of it queues no second re-assert.
+    """
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    await _first_session(emulated)
+    log = StateLog(hass, emulated)
+    emulator.rf_broadcast_delay = 0.1  # keeps the first re-assert in flight
+    connection = await _reconnect_after(
+        emulated, lambda: emulator.reboot(internet=False)
+    )
+    await _wait_zones(emulated, {SWITCH_ON: REASSERTING, DIMMER_ON: QUEUED})
+
+    hub = emulated.hub
+    seen: list[int] = []
+
+    async def record(message: dict) -> None:
+        seen.append(message["ZID"])
+
+    for zid in ON_ZONES:
+        hub.on(f"{hub.EVENT_REPORT_ZONE_PROPERTIES}:{zid}", record)
+    # Frames as the hub would send them; its request loop is busy.
+    for zid, name, device_type in (
+        (SWITCH_ON, "Hall", SWITCH),
+        (DIMMER_ON, "Lounge", DIMMER),
+    ):
+        await emulator.broadcast(
+            {
+                "ID": 0,
+                "Service": "ReportZoneProperties",
+                "ZID": zid,
+                "PropertyList": {
+                    "Name": name,
+                    "DeviceType": device_type,
+                    "PowerLevel": 100,
+                    "Power": False,
+                },
+                "Status": "Success",
+            }
+        )
+    await emulated.wait_until(lambda: len(seen) == 2, what="reports read")
+    assert _session_zones(emulated) == {
+        SWITCH_ON: REASSERTING,
+        DIMMER_ON: QUEUED,
+        ZONE_OFF: DONE,
+    }
+    emulator.rf_broadcast_delay = 0
+    await _wait_reconciled(emulated)
+
+    assert _set_zone_requests(emulated, connection) == [
+        (SWITCH_ON, {"Power": True}),
+        (DIMMER_ON, {"Power": True, "PowerLevel": LEVEL}),
+    ]
+    for zid in ON_ZONES:
+        assert STATE_OFF not in log.states(zid), log.states(zid)
+
+
 async def test_wall_switch_cancels_a_queued_reassert(
     hass: HomeAssistant, emulated_setup: EmulatedIntegration
 ) -> None:
