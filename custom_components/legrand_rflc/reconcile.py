@@ -134,6 +134,17 @@ class ZoneEntity(Protocol):
 
 
 @dataclass(slots=True)
+class OnThenOff:
+    """An off that must be sent as on-then-off (see light.py).
+
+    confirmation is the in-flight re-assert's future, to wait for instead
+    of sending step 1 again; None: send step 1.
+    """
+
+    confirmation: asyncio.Future[bool] | None = None
+
+
+@dataclass(slots=True)
 class RestartInfo:
     """What the integration knows about the hub's restarts."""
 
@@ -354,13 +365,27 @@ class Reconciler:
             self._maybe_reconciled()
 
     @callback
-    def command(self, zid: int) -> None:
-        """An HA command for zone zid is about to be sent; it ends a hold."""
+    def command(self, zid: int, *, off: bool) -> OnThenOff | None:
+        """An HA command for zone zid is about to be sent; it ends a hold.
+
+        Return OnThenOff if an off must be sent as on-then-off: the zone is
+        held, its re-assert is queued or in flight, or HA shows it on and
+        it has not reported yet in this unreconciled session.
+        """
         session = self._session
-        if session is None or session.zones.get(zid) in (None, _DONE, _REASSERTING):
-            return
+        if session is None or (state := session.zones.get(zid)) is None:
+            return None
+        if state == _REASSERTING:
+            return OnThenOff(session.confirmation) if off else None
+        if state == _DONE:
+            return None
+        entity = self._entities.get(zid)
+        plan = None
+        if off and (state != _NEW or (entity is not None and entity.is_on)):
+            plan = OnThenOff()
         self._release(session, zid)
         self._maybe_reconciled()
+        return plan
 
     @staticmethod
     def _release(session: _Session, zid: int) -> None:

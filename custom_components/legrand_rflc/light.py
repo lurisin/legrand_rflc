@@ -19,9 +19,9 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity import DeviceInfo
 
-from .const import COMMAND_TIMEOUT, DOMAIN, LegrandRFLCConfigEntry
+from .const import COMMAND_TIMEOUT, DOMAIN, REASSERT_CONFIRM, LegrandRFLCConfigEntry
 from .hub import Hub, NotConnectedError
-from .reconcile import Reconciler
+from .reconcile import OnThenOff, Reconciler
 
 _LOGGER: Final = logging.getLogger(__name__)
 
@@ -285,16 +285,92 @@ class _Switch(LightEntity):
                 # Retrieved: _on_disconnected may have failed it unawaited.
                 result.exception()
 
-    async def _async_set(self, message: dict, failed_key: str) -> None:
-        """Send a command; it ends the zone's hold or queued re-assert."""
-        self._reconciler.command(self._zid)
-        await self._async_command(message, failed_key)
+    async def _async_set(self, message: dict, failed_key: str, power: bool) -> None:
+        """Send a command, as on-then-off if the Reconciler says so.
+
+        The command ends the zone's hold or queued re-assert.
+        """
+        plan = self._reconciler.command(self._zid, off=not power)
+        if plan is None:
+            await self._async_command(message, failed_key)
+        else:
+            await self._async_on_then_off(plan, message, failed_key)
+
+    async def _async_on_then_off(
+        self, plan: OnThenOff, off_message: dict, failed_key: str
+    ) -> None:
+        """Turn the zone on, wait until the hub shows it on, then send off.
+
+        For a zone the hub may believe off since a restart: it drops an off
+        for a zone it believes off (Sources/RFM100_Tasks.c:2730-2735), and
+        an on and an off queued together transmit neither, because a queued
+        message carries no target (Sources/RFM100_Tasks.c:2083-2089). So
+        the off is sent only once the hub has shown the zone on: a
+        ZonePropertiesChanged with Power true, or a report with Power true
+        (the hub already believed it on, so the off will transmit). The
+        in-flight re-assert's confirmation is reused instead of a second
+        on. Bounded by REASSERT_CONFIRM + COMMAND_TIMEOUT.
+        """
+        hub = self._hub
+        if not hub.authenticated:
+            raise self._not_connected()
+        confirmation = plan.confirmation
+        own = confirmation is None
+        cancel: Callable[[], None] | None = None
+        if confirmation is None:
+            # Registered before the send: the broadcast often precedes the
+            # reply.
+            confirmation = self.expect_power_on()
+            on = confirmation
+
+            async def handle(reply: Mapping) -> None:
+                error = hub.StatusError(reply)
+                if error and not on.done():
+                    on.set_exception(
+                        HomeAssistantError(
+                            translation_domain=DOMAIN,
+                            translation_key=failed_key,
+                            translation_placeholders={
+                                "entity": self.entity_id or "",
+                                "error": str(error.args[2] or "hub error"),
+                            },
+                        )
+                    )
+
+            try:
+                cancel = await hub.handle_send(handle, self.reassert_message())
+            except OSError as err:  # NotConnectedError, or what the socket stored
+                self.forget_power_on(confirmation)
+                raise self._not_connected() from err
+        try:
+            try:
+                confirmed = await asyncio.wait_for(
+                    asyncio.shield(confirmation), REASSERT_CONFIRM
+                )
+            except TimeoutError:
+                confirmed = False
+            except OSError as err:  # failed by _on_disconnected
+                raise self._not_connected() from err
+        finally:
+            if cancel is not None:
+                cancel()
+            if own:
+                self.forget_power_on(confirmation)
+        if not confirmed:
+            _LOGGER.warning(
+                "%s: the hub did not show the light on within %s s; "
+                "sending the off anyway",
+                self.entity_id,
+                REASSERT_CONFIRM,
+            )
+        await self._async_command(off_message, failed_key)
 
     async def _async_switch(self, power: bool) -> None:
         """Send on/off command and await hub response."""
         await self._async_set(
             self._hub.compose_set_zone_properties(self._zid, power=power),
             "switch_failed",
+            power,
         )
 
     async def async_turn_on(self, **kwargs: Any) -> None:
@@ -398,6 +474,7 @@ class _Dimmer(_Switch):
         await self._async_set(
             self._hub.compose_set_zone_properties(self._zid, **properties),
             "dimmer_failed",
+            power,
         )
 
     async def async_turn_on(self, **kwargs: Any) -> None:

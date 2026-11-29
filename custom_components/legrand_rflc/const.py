@@ -29,8 +29,9 @@ REFRESH_RETRY: Final = 10.0
 # W3), so 75 s is too short.
 VERDICT_CAP: Final = 210.0
 
-# Seconds to wait for the hub to show a zone on (Power true) after the
-# SetZoneProperties Power true of a re-assert after a restart.
+# Seconds to wait for the hub to show a zone on (Power true) after a
+# SetZoneProperties Power true: the re-assert after a restart, and step 1 of
+# an off sent as on-then-off.
 REASSERT_CONFIRM: Final = 10.0
 
 
