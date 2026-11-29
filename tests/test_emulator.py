@@ -34,12 +34,17 @@ from .conftest import (
     EmulatedIntegration,
 )
 from .lc7001_emulator import (
+    ANNOUNCE_FIRMWARE_INSTALL,
+    ANNOUNCE_FORCED_RESTART,
+    ANNOUNCE_SYSTEM_RESTART,
+    ANNOUNCE_WATCHDOG,
     AUTH_CHALLENGE,
     AUTH_INVALID,
     AUTH_OK,
     DEFAULT_SYSTEM_TIME,
     GREETING,
     HOST,
+    TASK_ELIOT_REST,
     VALID_TIME_MIN,
     LC7001Emulator,
 )
@@ -835,3 +840,83 @@ async def test_same_state_rules_of_a_dimmer(lc7001: LC7001Emulator) -> None:
         report = await client.request({"Service": "ReportZoneProperties", "ZID": 0})
     assert report["PropertyList"]["PowerLevel"] == 40
     assert report["PropertyList"]["Power"] is False
+
+
+# ---- Debug frames ----
+
+DEBUG_KEYS = ["ID", "Context", "DebugStr", "CurrentTime", "uSec", "Seqno", "Number"]
+
+
+def _debug_frames(client: RawClient) -> list[dict[str, Any]]:
+    return [frame for frame in client.frames if "Context" in frame]
+
+
+async def test_debug_frames_of_the_watchdog_and_restarts(
+    lc7001: LC7001Emulator,
+) -> None:
+    """broadcastDebug frames: ID 0, Context, DebugStr, ... Number; no Service."""
+    async with RawClient(lc7001) as client:
+        sent = [
+            await lc7001.broadcast_watchdog_reboot(TASK_ELIOT_REST),
+            await lc7001.broadcast_task_counters_normal(),
+            await lc7001.broadcast_system_restart(400),
+            await lc7001.broadcast_forced_restart(),
+        ]
+        frames = await client.wait(
+            lambda: len(found := _debug_frames(client)) == 4 and found
+        )
+    assert frames == sent
+    assert all(list(frame) == DEBUG_KEYS for frame in frames)
+    assert [(f["Context"], f["DebugStr"], f["Number"]) for f in frames] == [
+        ("000000Debug Watchdog:", "Task has stalled - REBOOT", 16),
+        ("000001Debug Watchdog:", "All task counters are normal", 0),
+        ("000002Debug Socket_Task", "SYSTEM RESTART", 400),
+        (
+            "000003Debug restartSystemTimer failed - Forcing restart...",
+            "null-string",
+            0,
+        ),
+    ]
+    now = time.time()
+    assert all(now - 2 <= frame["CurrentTime"] <= now + 1 for frame in frames)
+
+
+@pytest.mark.parametrize(
+    ("kind", "texts"),
+    [
+        (ANNOUNCE_WATCHDOG, ["Task has stalled - REBOOT"]),
+        (ANNOUNCE_SYSTEM_RESTART, ["SYSTEM RESTART"] * 3),
+        (
+            ANNOUNCE_FIRMWARE_INSTALL,
+            [
+                "Entering InstallFirmwareToFlash()",
+                "InstallFirmwareToFlash() returned code",
+                *["SYSTEM RESTART"] * 3,
+            ],
+        ),
+        (
+            ANNOUNCE_FORCED_RESTART,
+            [
+                "Entering InstallFirmwareToFlash()",
+                "InstallFirmwareToFlash() returned code",
+                "null-string",
+            ],
+        ),
+    ],
+)
+async def test_reboot_announces_the_restart(
+    lc7001: LC7001Emulator, kind: str, texts: list[str]
+) -> None:
+    """The frames come before the connection ends; the count restarts at boot."""
+    async with RawClient(lc7001) as client:
+        await lc7001.reboot(announce=kind)
+        frames = await client.wait(
+            lambda: len(found := _debug_frames(client)) >= len(texts) and found
+        )
+        assert [frame["DebugStr"] for frame in frames] == texts
+        assert frames[0]["Context"].startswith("000000Debug")
+    async with RawClient(lc7001) as client:
+        frame = await _broadcast_and_read(
+            client, lc7001.broadcast_task_counters_normal, "debug"
+        )
+    assert frame["Context"] == "000000Debug Watchdog:"

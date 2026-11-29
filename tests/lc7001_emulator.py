@@ -55,6 +55,18 @@ DEFAULT_SYSTEM_TIME: Final = 1429810320
 # a clock that was set; a seeded clock stays below it.
 VALID_TIME_MIN: Final = 1575158400
 
+# Includes/typedefs.h:44-60: the task numbers a watchdog frame can name.
+# Only the two cloud tasks feed the watchdog (Eliot_MQTT_Task.c:1473,
+# Eliot_REST_Task.c:2730).
+TASK_ELIOT_MQTT: Final = 15
+TASK_ELIOT_REST: Final = 16
+
+# Restart announcements for reboot(announce=...).
+ANNOUNCE_WATCHDOG: Final = "watchdog"
+ANNOUNCE_SYSTEM_RESTART: Final = "system_restart"
+ANNOUNCE_FIRMWARE_INSTALL: Final = "firmware_install"
+ANNOUNCE_FORCED_RESTART: Final = "forced_restart"
+
 # Includes/globals.h:352: msgSequenceNum is an unsigned short.
 SEQNO_MASK: Final = 0xFFFF
 # Sources/jansson/memory.c:23-24: malloc_count/free_count are 32-bit
@@ -408,9 +420,17 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
             self._notify()
 
     async def reboot(
-        self, *, downtime: float = 0.0, internet: bool | None = None
+        self,
+        *,
+        downtime: float = 0.0,
+        internet: bool | None = None,
+        announce: str | None = None,
     ) -> None:
         """Reboot: connections close and the volatile state is lost.
+
+        announce sends the debug frames the firmware sends before that kind
+        of reset (see announce_restart()). The firmware then resets without
+        FIN or RST; the emulator closes its connections with a FIN.
 
         The zone table goes back to off/100 (Zones.c InitializeZoneArray), the
         lamps stay as they physically are, message counters start again, the
@@ -419,6 +439,8 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
         back, after downtime: the timer task starts with the JSON listener
         (Socket_Task.c:2302-2308), so uptime counts from then.
         """
+        if announce is not None:
+            await self.announce_restart(announce)
         await self.go_offline()
         if internet is not None:
             self.internet = internet
@@ -1048,7 +1070,11 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
     def debug_message(
         self, number: int, service: str | None, data: str
     ) -> dict[str, Any]:
-        """Event_Task.c ~146 broadcastDebug(): no Service and no Status."""
+        """Event_Task.c:146-192 broadcastDebug(): no Service and no Status.
+
+        Context counts the debug frames of this boot (a static int, :150),
+        an empty text becomes "null-string" (:172-182).
+        """
         context = f"{self.debug_count:06d}Debug"
         if service:
             context += f" {service}"
@@ -1085,6 +1111,66 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
         message = self.debug_message(number, service, data)
         await self.broadcast(message)
         return message
+
+    async def broadcast_watchdog_reboot(
+        self, task: int = TASK_ELIOT_MQTT
+    ) -> dict[str, Any]:
+        """The third stall since boot: this frame, 1 s, then a reset.
+
+        RFM100_Tasks.c:1711-1716; Number is the stalled task.
+        """
+        return await self.broadcast_debug(
+            task, "Watchdog:", "Task has stalled - REBOOT"
+        )
+
+    async def broadcast_task_counters_normal(self) -> dict[str, Any]:
+        """Every 5-minute watchdog pass with no stall (RFM100_Tasks.c:1723-1730)."""
+        return await self.broadcast_debug(
+            0, "Watchdog:", "All task counters are normal"
+        )
+
+    async def broadcast_system_restart(self, remaining_ms: int = 900) -> dict[str, Any]:
+        """Socket_Task.c:2640-2644: while 0 < restartSystemTimer < 1000 ms.
+
+        SystemRestart and ClearFlash set the timer to 1000 (Socket_Task.c
+        :1561-1566, 4631-4638), a firmware install to 2000 (:3986); Number
+        is the time left.
+        """
+        return await self.broadcast_debug(remaining_ms, "Socket_Task", "SYSTEM RESTART")
+
+    async def broadcast_firmware_install(self) -> list[dict[str, Any]]:
+        """UPDATE_COMMAND_INSTALL_FIRMWARE, Socket_Task.c:3959-3963."""
+        context = "UPDATE_COMMAND_INSTALL_FIRMWARE"
+        return [
+            await self.broadcast_debug(0, context, text)
+            for text in (
+                "Entering InstallFirmwareToFlash()",
+                "InstallFirmwareToFlash() returned code",
+            )
+        ]
+
+    async def broadcast_forced_restart(self) -> dict[str, Any]:
+        """Socket_Task.c:3989: the restart timer did not fire; reset 1 s later."""
+        return await self.broadcast_debug(
+            0, "restartSystemTimer failed - Forcing restart...", ""
+        )
+
+    async def announce_restart(self, kind: str) -> list[dict[str, Any]]:
+        """Send the debug frames that precede a reset of this kind."""
+        frames: list[dict[str, Any]] = []
+        if kind == ANNOUNCE_WATCHDOG:
+            frames.append(await self.broadcast_watchdog_reboot())
+        elif kind in (ANNOUNCE_FIRMWARE_INSTALL, ANNOUNCE_FORCED_RESTART):
+            frames.extend(await self.broadcast_firmware_install())
+        elif kind != ANNOUNCE_SYSTEM_RESTART:
+            raise ValueError(kind)
+        if kind == ANNOUNCE_FORCED_RESTART:
+            frames.append(await self.broadcast_forced_restart())
+        elif kind != ANNOUNCE_WATCHDOG:
+            # The socket task repeats the frame until the reset.
+            for remaining_ms in (900, 600, 300):
+                frames.append(await self.broadcast_system_restart(remaining_ms))
+        return frames
 
     def time_change_message(self) -> dict[str, Any]:
         """Event_Task.c:243-260 broadcastTimeChange(): no Seqno."""
