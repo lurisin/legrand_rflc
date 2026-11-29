@@ -7,6 +7,7 @@ sensor and the restart info in the diagnostics, against LC7001Emulator.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
@@ -15,7 +16,12 @@ from unittest.mock import patch
 
 import pytest
 from homeassistant.components.sensor import SensorDeviceClass
-from homeassistant.const import ATTR_DEVICE_CLASS, STATE_UNKNOWN, EntityCategory
+from homeassistant.const import (
+    ATTR_DEVICE_CLASS,
+    STATE_UNAVAILABLE,
+    STATE_UNKNOWN,
+    EntityCategory,
+)
 from homeassistant.core import HomeAssistant, State
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
@@ -24,6 +30,9 @@ from homeassistant.util import dt as dt_util
 from custom_components.legrand_rflc import reboot
 from custom_components.legrand_rflc import reconcile as reconcile_module
 from custom_components.legrand_rflc.const import DOMAIN
+from custom_components.legrand_rflc.diagnostics import (
+    async_get_config_entry_diagnostics,
+)
 
 from .conftest import EmulatedIntegration
 from .lc7001_emulator import (
@@ -411,3 +420,55 @@ async def test_last_restart_sensor_unknown_at_the_cap(
         reboot.NOT_REBOOTED,
         reboot.TIER_FIRST_SYNC,
     )
+
+
+# ---- diagnostics ----
+
+
+async def test_diagnostics_carry_the_restart_info(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """After a restart, connected and while disconnected; JSON as it is."""
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    await _first_session(emulated)
+    await _reconnect_after(emulated, emulator.reboot)
+    emulator.diagnostic_counters["rfm100MsgAllocErr:"] = 3
+    await emulator.broadcast_task_counters_normal()
+    await emulator.minute()
+    await _wait_reconciled(emulated)
+    await _barrier(emulated)
+
+    diag = await async_get_config_entry_diagnostics(hass, emulated.entry)
+
+    restart = diag["restart"]
+    detected_at = dt_util.parse_datetime(restart.pop("detected_at"))
+    watchdog_normal_at = dt_util.parse_datetime(restart.pop("watchdog_normal_at"))
+    assert detected_at is not None and watchdog_normal_at is not None
+    assert restart == {
+        "boot_estimate": _from_timestamp(emulator.first_system_time),
+        "verdict": reboot.REBOOTED,
+        "tier": reboot.TIER_FIRST_SYNC,
+        "reasserted_zones": [emulated.entity_id(zid) for zid in ON_ZONES],
+        "failed_reasserts": [],
+        "diagnostic_errors": {
+            "rfm100MsgAllocErr:": 3,
+            "socketMonMsgAllocErr:": 0,
+            "no_json_msg_slot:": 0,
+        },
+    }
+    assert [zone["zid"] for zone in diag["zones"]] == list(emulator.zones)
+    json.dumps(diag)
+
+    async with emulator.offline():
+        await emulated.wait_until(
+            lambda: _last_restart(hass).state == STATE_UNAVAILABLE,
+            what="disconnected",
+        )
+        offline = await async_get_config_entry_diagnostics(hass, emulated.entry)
+
+    assert offline["hub"]["connected"] is False
+    assert "zones" not in offline
+    assert offline["restart"]["verdict"] == reboot.REBOOTED
+    assert offline["restart"]["reasserted_zones"] == restart["reasserted_zones"]
+    json.dumps(offline)

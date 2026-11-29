@@ -19,6 +19,18 @@ from custom_components.legrand_rflc.reconcile import Reconciler
 
 from .conftest import MOCK_HOST, MOCK_KEY_HEX, MOCK_MAC, MockHub, make_zone
 
+# The restart info before any reconnection.
+NO_RESTART_INFO = {
+    "boot_estimate": None,
+    "verdict": None,
+    "tier": None,
+    "detected_at": None,
+    "reasserted_zones": [],
+    "failed_reasserts": [],
+    "watchdog_normal_at": None,
+    "diagnostic_errors": None,
+}
+
 
 async def test_diagnostics_connected(hass: HomeAssistant) -> None:
     """Test diagnostics when hub is connected."""
@@ -49,6 +61,7 @@ async def test_diagnostics_connected(hass: HomeAssistant) -> None:
     assert "zones" in diag
     assert len(diag["zones"]) == 1
     assert diag["zones"][0]["zid"] == 0
+    assert diag["restart"] == NO_RESTART_INFO
 
 
 async def test_diagnostics_disconnected(hass: HomeAssistant) -> None:
@@ -71,6 +84,7 @@ async def test_diagnostics_disconnected(hass: HomeAssistant) -> None:
 
     assert diag["hub"]["connected"] is False
     assert "zones" not in diag
+    assert diag["restart"] == NO_RESTART_INFO
 
 
 def _entry(hass: HomeAssistant, hub: MockHub) -> MockConfigEntry:

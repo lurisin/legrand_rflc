@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 from collections.abc import Mapping
+from datetime import datetime
 from typing import Any, Final
 
 from homeassistant.components.diagnostics import async_redact_data
@@ -12,10 +14,19 @@ from homeassistant.const import CONF_AUTHENTICATION
 from homeassistant.core import HomeAssistant
 
 from .const import LegrandRFLCConfigEntry
+from .reconcile import RestartInfo
 
 _LOGGER: Final = logging.getLogger(__name__)
 
 TO_REDACT: Final = {CONF_AUTHENTICATION}
+
+
+def _restart_info(info: RestartInfo) -> dict[str, Any]:
+    """The Reconciler's restart info, datetimes as ISO 8601 strings."""
+    return {
+        key: value.isoformat() if isinstance(value, datetime) else value
+        for key, value in dataclasses.asdict(info).items()
+    }
 
 
 async def async_get_config_entry_diagnostics(
@@ -32,6 +43,8 @@ async def async_get_config_entry_diagnostics(
             "connected": hub.connected,
             "authenticated": hub.authenticated,
         },
+        # Kept across reconnections: also useful while disconnected.
+        "restart": _restart_info(entry.runtime_data.reconciler.restart_info),
     }
 
     if not (hub.connected and hub.authenticated):
