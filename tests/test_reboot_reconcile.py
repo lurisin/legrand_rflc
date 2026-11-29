@@ -40,6 +40,7 @@ from .lc7001_emulator import (
     SWITCH,
     VALID_TIME_MIN,
     EmulatedZone,
+    ReplyRule,
 )
 
 RECONCILE_LOGGER = "custom_components.legrand_rflc.reconcile"
@@ -55,6 +56,10 @@ LEVEL = 75
 SHOWN = {SWITCH_ON: STATE_ON, DIMMER_ON: STATE_ON, ZONE_OFF: STATE_OFF}
 # A cap that the scaled asyncio turns into 0.3 s.
 SHORT_CAP = 10.0
+# A refresh retry that the scaled asyncio turns into 3 s: the session stays
+# open while a report is held back.
+LONG_RETRY = 100.0
+OTHER_MCUID = "11111111 22222222 33333333 44444444"
 SCALED_REASSERT_CONFIRM = REASSERT_CONFIRM * TIME_SCALE
 
 HELD = "held"
@@ -543,6 +548,147 @@ async def test_dimmer_off_at_another_level_is_applied_at_once(
     assert session is not None and session.verdict is None
     assert session.zones[DIMMER_ON] == DONE
     assert _set_zone_requests(emulated, connection) == []
+
+
+async def test_another_hub_is_unknown_and_the_hubs_off_wins(
+    hass: HomeAssistant,
+    emulated_setup: EmulatedIntegration,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A different MCUID (R0) decides "unknown" before the cap: nothing sent."""
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    await _first_session(emulated)
+    emulator.mcuid = OTHER_MCUID
+    connection = await _outage(emulated, {SWITCH_ON: {"power": False}})
+    await _wait_zones(emulated, {SWITCH_ON: HELD})
+
+    await emulator.minute()
+    await emulated.wait_states({SWITCH_ON: STATE_OFF})
+    await _wait_reconciled(emulated)
+
+    assert _set_zone_requests(emulated, connection) == []
+    assert not emulator.zones[SWITCH_ON].lamp_on
+    assert emulated.state(DIMMER_ON) == STATE_ON
+    reconciler = _reconciler(emulated)
+    info = reconciler.restart_info
+    assert (info.verdict, info.tier) == (reboot.UNKNOWN, reboot.TIER_MCUID)
+    assert _records(caplog, RECONCILE_LOGGER) == [
+        "127.0.0.1: cannot tell whether the hub restarted (tier R0); its report "
+        "wins, nothing is re-asserted; shown as reported: "
+        f"{emulated.entity_id(SWITCH_ON)}"
+    ]
+    # Only the cap arms the late proof.
+    assert reconciler._late is None  # noqa: SLF001
+
+
+# ---- a zone's first report after the verdict ----
+
+
+def _hold_switch_reports(emulated: EmulatedIntegration) -> ReplyRule:
+    """Hold the replies to the switch's report requests of the next session."""
+    emulator = emulated.emulator
+    number = len(emulator.connections) + 1
+    return emulator.hold_replies(
+        lambda conn, request: conn == number
+        and request.get("Service") == "ReportZoneProperties"
+        and request.get("ZID") == SWITCH_ON
+    )
+
+
+async def _release_late_report(
+    emulated: EmulatedIntegration,
+    held: ReplyRule,
+    connection: int,
+    verdict: str,
+    log: StateLog,
+) -> None:
+    """Release the switch's report after the verdict: the hub's off wins."""
+    session = _reconciler(emulated)._session  # noqa: SLF001
+    # The verdict came first: the switch has not reported yet.
+    assert session is not None and session.verdict == verdict
+    assert session.zones[SWITCH_ON] == "new"
+    assert emulated.state(SWITCH_ON) == STATE_ON
+
+    await emulated.emulator.release_replies(held)
+    await _wait_reconciled(emulated, 3)
+
+    assert _set_zone_requests(emulated, connection) == []
+    assert emulated.state(SWITCH_ON) == STATE_OFF
+    assert log.states(SWITCH_ON)[-1] == STATE_OFF
+    assert not emulated.emulator.zones[SWITCH_ON].lamp_on
+    assert emulated.state(DIMMER_ON) == STATE_ON
+
+
+async def test_report_after_not_rebooted_is_applied(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """R3 "not_rebooted" before the switch's report (e.g. a lost reply)."""
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    await _first_session(emulated)
+    log = StateLog(hass, emulated)
+    held = _hold_switch_reports(emulated)
+    with patch.object(reconcile_module, "REFRESH_RETRY", LONG_RETRY):
+        connection = await _outage(emulated, {SWITCH_ON: {"power": False}})
+        await emulator.wait_request(
+            "ReportZoneProperties", connection=connection, zid=SWITCH_ON
+        )
+        await emulator.minute()
+        await emulated.wait_until(
+            lambda: _reconciler(emulated).restart_info.verdict
+            == reboot.NOT_REBOOTED,
+            what="not_rebooted",
+        )
+        await _release_late_report(
+            emulated, held, connection, reboot.NOT_REBOOTED, log
+        )
+
+
+async def test_report_after_unknown_from_another_hub_is_applied(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """R0 "unknown" (another MCUID) before the switch's report."""
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    await _first_session(emulated)
+    log = StateLog(hass, emulated)
+    held = _hold_switch_reports(emulated)
+    emulator.mcuid = OTHER_MCUID
+    with patch.object(reconcile_module, "REFRESH_RETRY", LONG_RETRY):
+        connection = await _outage(emulated, {SWITCH_ON: {"power": False}})
+        await emulator.wait_request(
+            "ReportZoneProperties", connection=connection, zid=SWITCH_ON
+        )
+        await emulator.minute()
+        await emulated.wait_until(
+            lambda: _reconciler(emulated).restart_info.tier == reboot.TIER_MCUID,
+            what="unknown (R0)",
+        )
+        await _release_late_report(emulated, held, connection, reboot.UNKNOWN, log)
+
+
+async def test_report_after_unknown_at_the_cap_is_applied(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """The cap before the switch's report.
+
+    With the real constants the refresh gives up long before the cap; the
+    shortened cap and the long retry only force this order.
+    """
+    emulated = emulated_setup
+    log = StateLog(hass, emulated)
+    held = _hold_switch_reports(emulated)
+    with (
+        patch.object(reconcile_module, "VERDICT_CAP", SHORT_CAP),
+        patch.object(reconcile_module, "REFRESH_RETRY", LONG_RETRY),
+    ):
+        connection = await _outage(emulated, {SWITCH_ON: {"power": False}})
+        await emulated.wait_until(
+            lambda: _reconciler(emulated).restart_info.verdict == reboot.UNKNOWN,
+            what="unknown at the cap",
+        )
+        await _release_late_report(emulated, held, connection, reboot.UNKNOWN, log)
 
 
 # ---- the cap ----
