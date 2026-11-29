@@ -653,3 +653,34 @@ async def test_seqno_is_one_global_wrapping_counter(lc7001: LC7001Emulator) -> N
     async with RawClient(lc7001) as client:
         frame = await _broadcast_and_read(client, lc7001.broadcast_memory, "memory")
     assert frame["Seqno"] == 4
+
+
+# ---- The minute tick ----
+
+
+async def test_minute_sends_time_memory_then_diagnostics(
+    lc7001: LC7001Emulator,
+) -> None:
+    """SystemPropertiesChanged, BroadcastMemory, BroadcastDiagnostics.
+
+    Nothing but pings reaches a client before the minute tick.
+    """
+    async with RawClient(lc7001) as client:
+        await client.next_ping()
+        await client.next_ping()
+        assert client.messages() == []
+        await lc7001.minute()
+        frames = await client.wait(
+            lambda: len(found := client.messages()) >= 3 and found
+        )
+    assert [frame["Service"] for frame in frames] == [
+        "SystemPropertiesChanged",
+        "BroadcastMemory",
+        "BroadcastDiagnostics",
+    ]
+    time_change = frames[0]
+    assert set(time_change) == {"ID", "Service", "PropertyList", "Status"}
+    assert list(time_change["PropertyList"]) == ["CurrentTime"]
+    assert "Seqno" not in time_change
+    assert frames[2]["Seqno"] == frames[1]["Seqno"] + 1
+    assert abs(time_change["PropertyList"]["CurrentTime"] - time.time()) <= 2

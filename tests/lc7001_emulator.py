@@ -1076,11 +1076,33 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
         await self.broadcast(message)
         return message
 
+    def time_change_message(self) -> dict[str, Any]:
+        """Event_Task.c:243-260 broadcastTimeChange(): no Seqno."""
+        self._allocate()
+        return {
+            "ID": 0,
+            "Service": "SystemPropertiesChanged",
+            # BuildSystemPropertiesObject(NEW_TIME), Socket_Task.c:8327-8337.
+            "PropertyList": {"CurrentTime": self.current_time()},
+            "Status": "Success",
+        }
+
+    async def broadcast_time_change(self) -> dict[str, Any]:
+        message = self.time_change_message()
+        await self.broadcast(message)
+        return message
+
     async def minute(self) -> None:
-        """Event_Task.c ~642: the minute handler's two broadcasts."""
+        """HandleMinuteChange(), Event_Task.c:556-645, as a client sees it.
+
+        A sync attempt while unsynced (:572-587), then SystemPropertiesChanged
+        with CurrentTime (:597), BroadcastMemory and BroadcastDiagnostics
+        (:642-643). The hub pushes nothing when a client connects: these
+        come only with the minute tick.
+        """
         if not self.synced:
-            # Event_Task.c:572-587: every tick retries until a sync works.
             self.sync()
+        await self.broadcast_time_change()
         await self.broadcast_memory()
         await self.broadcast_diagnostics()
 
