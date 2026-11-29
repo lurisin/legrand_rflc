@@ -3,7 +3,7 @@
 ``LC7001Emulator`` is an asyncio TCP server on 127.0.0.1 (ephemeral port) that
 talks to the real vendored ``hub.py`` over a real socket. Where it matters the
 behaviour follows the LC7001 4.7.x firmware source (GPLv2). The comments cite
-``File.c:line`` for ``Sources/File.c`` and ``Includes/file.h:line`` under the
+``Sources/<file>:<line>`` and ``Includes/<file>:<line>``, relative to the
 tree's ``Embedded/`` directory; ``~line`` marks an approximate line, and
 "assumption" what was not confirmed there.
 
@@ -49,10 +49,10 @@ MAC: Final = "001122334455"
 SWITCH: Final = "Switch"
 DIMMER: Final = "Dimmer"
 
-# Zones.c:31-35 InitializeZoneArray(): at boot every zone is off at level 100.
+# Sources/Zones.c:31-35 InitializeZoneArray(): at boot every zone is off at level 100.
 BOOT_POWER: Final = False
 BOOT_POWER_LEVEL: Final = 100
-# Socket_Task.c:6371-6372: HandleSetZoneProperties() resets RampRate to 50.
+# Sources/Socket_Task.c:6371-6372: HandleSetZoneProperties() resets RampRate to 50.
 DEFAULT_RAMP_RATE: Final = 50
 MAX_POWER_LEVEL: Final = 100
 
@@ -64,8 +64,8 @@ DEFAULT_SYSTEM_TIME: Final = 1429810320
 VALID_TIME_MIN: Final = 1575158400
 
 # Includes/typedefs.h:44-60: the task numbers a watchdog frame can name.
-# Only the two cloud tasks feed the watchdog (Eliot_MQTT_Task.c:1473,
-# Eliot_REST_Task.c:2730).
+# Only the two cloud tasks feed the watchdog (Sources/Eliot_MQTT_Task.c:1473,
+# Sources/Eliot_REST_Task.c:2730).
 TASK_ELIOT_MQTT: Final = 15
 TASK_ELIOT_REST: Final = 16
 
@@ -75,9 +75,9 @@ ANNOUNCE_SYSTEM_RESTART: Final = "system_restart"
 ANNOUNCE_FIRMWARE_INSTALL: Final = "firmware_install"
 ANNOUNCE_FORCED_RESTART: Final = "forced_restart"
 
-# Event_Task.c:387-480: error counters that BroadcastDiagnostics carries
+# Sources/Event_Task.c:387-480: error counters that BroadcastDiagnostics carries
 # only when nonzero, in this order (both blocks are compiled in,
-# Event_Task.c:50-51). RAM globals: 0 again at boot.
+# Sources/Event_Task.c:50-51). RAM globals: 0 again at boot.
 DIAGNOSTIC_COUNTERS: Final = (
     "other_send_err:",
     "other_recv_err:",
@@ -106,7 +106,7 @@ SEQNO_MASK: Final = 0xFFFF
 COUNTER_MASK: Final = 0xFFFFFFFF
 
 # Includes/typedefs.h ~85-92. The firmware sends these with sizeof(), so the
-# NUL terminator goes on the wire too (Socket_Task.c ~2787, ~3028, ~3034).
+# NUL terminator goes on the wire too (Sources/Socket_Task.c ~2787, ~3028, ~3034).
 GREETING: Final = b"Hello V1 \x00"
 AUTH_OK: Final = b"[OK]\n\r\n\x00"
 AUTH_INVALID: Final = b"[INVALID]\x00"
@@ -160,7 +160,7 @@ class EmulatedZone:
 
     def __post_init__(self) -> None:
         if self.device_type == SWITCH:
-            # Socket_Task.c:6529-6546: a switch level is always 100.
+            # Sources/Socket_Task.c:6529-6546: a switch level is always 100.
             self.power_level = MAX_POWER_LEVEL
         if self.lamp_on is None:
             self.lamp_on = self.power
@@ -172,7 +172,7 @@ class EmulatedZone:
 
         ALL_PROPERTIES_BITMASK is 0x37, "don't include ramp rate"
         (Includes/defines.h:182-187), in BuildZonePropertiesObject's order
-        (Socket_Task.c:6686-6760). Power is the hub's belief, not the lamp.
+        (Sources/Socket_Task.c:6686-6760). Power is the hub's belief, not the lamp.
         """
         return {
             "Name": self.name,
@@ -283,17 +283,18 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
     ) -> None:
         self.mac = mac
         self.key = key
-        # The firmware chooses the mode per connection (Socket_Task.c ~2780).
+        # The firmware chooses the mode per connection (Sources/Socket_Task.c ~2780).
         self.auth = auth or (AUTH_CHALLENGE if key is not None else AUTH_NONE)
-        # Socket_Task.c:3343, Includes/defines.h:38: a ping goes to a socket that
-        # was sent nothing for MAX_SOCKET_QUIET_TIME (5000 ms) since accept or
-        # since the last delivered frame.
+        # Sources/Socket_Task.c:3343, Includes/defines.h:38: a ping goes to a
+        # socket that was sent nothing for MAX_SOCKET_QUIET_TIME (5000 ms)
+        # since accept or since the last delivered frame.
         self.ping_interval = ping_interval
         self.pings_enabled = True
-        # Socket_Task.c ~2930-3030, Includes/typedefs.h ~93: [OK] or [INVALID] is
-        # sent when JSA_EVAL_WAIT_SEC (2 s) passed since the last received
-        # character. Here: [INVALID] after auth_timeout without a match, [OK]
-        # auth_ok_delay after the match (the firmware waits 2 s for both).
+        # Sources/Socket_Task.c ~2930-3030, Includes/typedefs.h ~93: [OK] or
+        # [INVALID] is sent when JSA_EVAL_WAIT_SEC (2 s) passed since the last
+        # received character. Here: [INVALID] after auth_timeout without a
+        # match, [OK] auth_ok_delay after the match (the firmware waits 2 s
+        # for both).
         self.auth_timeout = auth_timeout
         self.auth_ok_delay = auth_ok_delay
         # True: a time server answers (SNTP or NIST). Change it at any time;
@@ -301,10 +302,10 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
         self.internet = internet
         self.firmware_version = firmware_version
         self.free_memory = free_memory
-        # The MCU's unique ID, "%08X %08X %08X %08X" (Event_Task.c:336-337):
+        # The MCU's unique ID, "%08X %08X %08X %08X" (Sources/Event_Task.c:336-337):
         # another value is another hub.
         self.mcuid = mcuid
-        # Seconds east of UTC, DST included (EffectiveTimeZone, Socket_Task.c
+        # Seconds east of UTC, DST included (EffectiveTimeZone, Sources/Socket_Task.c
         # :8313). Kept in flash, so a reboot keeps it.
         self.time_zone = effective_time_zone
         self.effective_time_zone = effective_time_zone
@@ -324,8 +325,8 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
         # True: a SetZoneProperties that the RF task acts on has its
         # ZonePropertiesChanged sent before the reply. The RF task (priority
         # 14) outranks the socket task (18) and broadcasts before it
-        # transmits (Tasks.c:58, 62; RFM100_Tasks.c:2756-2786), so when it is
-        # idle that is the firmware's usual order. False, or a
+        # transmits (Sources/Tasks.c:58, 62; Sources/RFM100_Tasks.c:2756-2786),
+        # so when it is idle that is the firmware's usual order. False, or a
         # rf_broadcast_delay (the RF task busy): the reply goes first.
         self.broadcast_before_reply = broadcast_before_reply
         self.rf_broadcast_delay = 0.0
@@ -357,17 +358,17 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
         self.boot_count += 1
         self._boot_mono = self._mono()
         self.boot_time = self.utc()
-        # Event_Task.c:2591-2593: the clock starts at DEFAULT_SYSTEM_TIME.
+        # Sources/Event_Task.c:2591-2593: the clock starts at DEFAULT_SYSTEM_TIME.
         self._set_mqx(DEFAULT_SYSTEM_TIME)
         self.synced = False  # systemTimeValid
         # Includes/globals.h:373-374, RAM only: 0 until the first sync.
         self.first_system_time = 0
-        # Event_Task.c:191/303/486: one sequence for the debug, memory and
+        # Sources/Event_Task.c:191/303/486: one sequence for the debug, memory and
         # diagnostics broadcasts; a RAM global, so 0 again at boot, and it
         # wraps (see _next_seqno).
         self.msg_seqno = 0
         # Malloc_Count:/Free_Count: count every jansson allocation and free
-        # (jansson/memory.c:76, :116): 0 at boot, then they only grow
+        # (Sources/jansson/memory.c:76, :116): 0 at boot, then they only grow
         # (mod 2**32).
         self.malloc_count = 0
         self.free_count = 0
@@ -376,7 +377,7 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
         self.debug_count = 0
         # Set a DIAGNOSTIC_COUNTERS key to make BroadcastDiagnostics carry it.
         self.diagnostic_counters: dict[str, int] = {}
-        # Event_Task.c:2604-2617: the timer task syncs right after seeding,
+        # Sources/Event_Task.c:2604-2617: the timer task syncs right after seeding,
         # about 1 s after boot and before a client can authenticate. The
         # emulator does it at once (it accepts no connection before).
         self.sync()
@@ -487,12 +488,12 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
         of reset (see announce_restart()). The firmware then resets without
         FIN or RST; the emulator closes its connections with a FIN.
 
-        The zone table goes back to off/100 (Zones.c InitializeZoneArray), the
+        The zone table goes back to off/100 (Sources/Zones.c InitializeZoneArray), the
         lamps stay as they physically are, message counters start again, the
         clock is seeded again and firstSystemTime is 0 until a time sync
         (at boot when there is internet). The boot happens when the hub comes
         back, after downtime: the timer task starts with the JSON listener
-        (Socket_Task.c:2302-2308), so uptime counts from then.
+        (Sources/Socket_Task.c:2302-2308), so uptime counts from then.
         """
         if announce is not None:
             await self.announce_restart(announce)
@@ -502,7 +503,7 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
         if downtime:
             await asyncio.sleep(downtime)
         for zone in self.zones.values():
-            # Zones.c:31-35: state and level live in RAM only. Name, type and
+            # Sources/Zones.c:31-35: state and level live in RAM only. Name, type and
             # RampRate are in the flash record (Includes/typedefs.h:157-166).
             zone.power = BOOT_POWER
             zone.power_level = BOOT_POWER_LEVEL
@@ -538,10 +539,10 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
         return int(self._mqx_set_to + self._mono() - self._mqx_set_at)
 
     def sync(self) -> bool:
-        """One time sync attempt, getLocalTime() (Event_Task.c:975-1054).
+        """One time sync attempt, getLocalTime() (Sources/Event_Task.c:975-1054).
 
         Without internet nothing changes. Otherwise the clock is set to UTC
-        plus EffectiveTimeZone (SNTP Event_Task.c:999, NIST :914) and, at the
+        plus EffectiveTimeZone (SNTP Sources/Event_Task.c:999, NIST :914) and, at the
         first sync of this boot only, firstSystemTime to UTC seconds
         (:1047-1051, its single writer). minute() calls this while the hub
         is unsynced (:572-587).
@@ -595,12 +596,12 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
             if not await self._challenge(conn):
                 return
         elif conn.mode == AUTH_SETKEY:
-            # Socket_Task.c ~2787-2800.
+            # Sources/Socket_Task.c ~2787-2800.
             await self._write(conn, SETKEY + self._mac_json() + SETKEY_PADDING)
             conn.greeted_at = conn.authenticated_at = self._now()
             conn.json_enabled = True
         else:
-            # Socket_Task.c ~2805: the MAC JSON is sent without a NUL, so the
+            # Sources/Socket_Task.c ~2805: the MAC JSON is sent without a NUL, so the
             # client sees it only with the next frame (the first ping).
             await self._write(conn, self._mac_json())
             conn.greeted_at = self._now()
@@ -620,7 +621,7 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
         return json.dumps({"MAC": self.mac}, separators=(",", ":")).encode()
 
     async def _challenge(self, conn: _Connection) -> bool:
-        """Socket_Task.c ~2826-3040: challenge, then a sliding hex window.
+        """Sources/Socket_Task.c ~2826-3040: challenge, then a sliding hex window.
 
         Every received character restarts a JSA_EVAL_WAIT_SEC timer; the
         response is judged when it expires. Characters that are not hex
@@ -743,7 +744,7 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
     # ---- request processing ----
 
     async def _process(self, conn: _Connection, request: dict[str, Any]) -> None:
-        # Socket_Task.c ~5462 ProcessJsonPacket(): ID, then Service, then the
+        # Sources/Socket_Task.c ~5462 ProcessJsonPacket(): ID, then Service, then the
         # handler's fields, then Status Success unless an error was set.
         self._allocate()
         if "ID" not in request:
@@ -760,7 +761,7 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
         reply["Service"] = service
         actions = _Actions()
         if conn.mode == AUTH_SETKEY and service != "SetSystemProperties":
-            # Socket_Task.c ~5039: only SetSystemProperties/Keys in this mode.
+            # Sources/Socket_Task.c ~5039: only SetSystemProperties/Keys in this mode.
             self._error(reply, "Only Keys may be set in this mode.", 3)
         else:
             handler = getattr(self, f"_handle_{service}", None)
@@ -773,7 +774,7 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
                 elif result:
                     actions.after.extend(result)
         reply.setdefault("Status", "Success")
-        # Socket_Task.c:3258-3303: frames queued while the request is handled
+        # Sources/Socket_Task.c:3258-3303: frames queued while the request is handled
         # go out before the reply, the handler's echo right after it.
         for action in actions.before:
             await action()
@@ -813,10 +814,10 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
         return zone
 
     def _handle_ReportZoneProperties(self, conn, request, reply):  # noqa: N802
-        """Socket_Task.c:6227-6283: ZID and PropertyList on success only.
+        """Sources/Socket_Task.c:6227-6283: ZID and PropertyList on success only.
 
         An error reply has ID, Service, Status, ErrorText and ErrorCode
-        (BuildErrorResponse, Socket_Task.c:4885-4890): no ZID.
+        (BuildErrorResponse, Sources/Socket_Task.c:4885-4890): no ZID.
         """
         zone = self._zone_or_error(request, reply)
         if zone is not None:
@@ -824,7 +825,7 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
             reply["PropertyList"] = zone.property_list()
 
     def _handle_SetZoneProperties(self, conn, request, reply):  # noqa: N802
-        """Socket_Task.c:6291-6470 and RFM100_Tasks.c:2669-2800.
+        """Sources/Socket_Task.c:6291-6470 and Sources/RFM100_Tasks.c:2669-2800.
 
         The reply carries only ID, Service and Status (no ZID). A change in
         Power/PowerLevel is reported later by a ZonePropertiesChanged
@@ -880,8 +881,8 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
             zone.name = properties["Name"]
         actions = _Actions()
         if broadcast:
-            # Socket_Task.c:6436-6462: a copy of the request, sent after the
-            # reply (Socket_Task.c:3300-3303), without Power.
+            # Sources/Socket_Task.c:6436-6462: a copy of the request, sent after the
+            # reply (Sources/Socket_Task.c:3300-3303), without Power.
             echo = copy.deepcopy(request)
             echo_properties = echo["PropertyList"]
             if not transmit and zone.device_type == SWITCH:
@@ -916,7 +917,7 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
         source: str,
         connection: int | None = None,
     ) -> None:
-        """RFM100_Tasks.c:2669-2800 HandleTransmitTaskMessage().
+        """Sources/RFM100_Tasks.c:2669-2800 HandleTransmitTaskMessage().
 
         The decision is taken against the hub's belief: on at the same level
         or off and staying off sends no RF (:2712-2735); off with a new level
@@ -966,16 +967,18 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
             self.add_a_light = bool(properties["AddALight"])
 
     def _handle_TriggerRampAllCommand(self, conn, request, reply):  # noqa: N802
-        """Socket_Task.c:10930-11068: one RF multicast, then every zone.
+        """Sources/Socket_Task.c:10930-11068: one RF multicast, then every zone.
 
         HandleTargetValueAll() runs inside the request handler, so its
         per-zone ZonePropertiesChanged frames (ID, Service, ZID, PropertyList
         with PowerLevel and Power, Status) precede the reply. Only named
         switches and dimmers: a switch is on above 49, a dimmer above 0 and
         it takes the level only at 100. The multicast is sent whatever the
-        hub believes, so every lamp follows.
+        hub believes, so every lamp follows. Assumption (the device firmware
+        is not in the tree): a lamp ends at the level the hub stores, also
+        for a level between 1 and 99.
         """
-        # Socket_Task.c:10946-10973.
+        # Sources/Socket_Task.c:10946-10973.
         if "PowerLevel" not in request:
             self._error(reply, "No PowerLevel field", 14)
             return None
@@ -1023,7 +1026,7 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
         return _Actions(before=[ramp_all])
 
     def system_properties(self) -> dict[str, Any]:
-        """PropertyList of ReportSystemProperties (Socket_Task.c:8172-8351)."""
+        """PropertyList of ReportSystemProperties (Sources/Socket_Task.c:8172-8351)."""
         return {
             "AddALight": self.add_a_light,
             "TimeZone": self.time_zone,
@@ -1097,7 +1100,7 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
                 await self._send_message(conn, message)
 
     async def broadcast_zone_changed(self, zid: int) -> None:
-        """RFM100_Tasks.c:2766-2786: ZID, PropertyList, ID, Service, Status."""
+        """Sources/RFM100_Tasks.c:2766-2786: ZID, PropertyList, ID, Service, Status."""
         zone = self.zones[zid]
         await self.broadcast(
             {
@@ -1115,7 +1118,7 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
         )
 
     def memory_message(self, **overrides: Any) -> dict[str, Any]:
-        """Event_Task.c:265-306 broadcastMemoryUse().
+        """Sources/Event_Task.c:265-306 broadcastMemoryUse().
 
         The frame is built (and its Seqno taken) whether or not a client is
         connected.
@@ -1143,7 +1146,7 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
         return message
 
     def diagnostics_message(self, **overrides: Any) -> dict[str, Any]:
-        """Event_Task.c:314-489 broadcastDiagnostics().
+        """Sources/Event_Task.c:314-489 broadcastDiagnostics().
 
         It takes the next Seqno too (:486), so a minute tick advances the
         shared sequence by two.
@@ -1179,7 +1182,7 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
     def debug_message(
         self, number: int, service: str | None, data: str
     ) -> dict[str, Any]:
-        """Event_Task.c:146-192 broadcastDebug(): no Service and no Status.
+        """Sources/Event_Task.c:146-192 broadcastDebug(): no Service and no Status.
 
         Context counts the debug frames of this boot (a static int, :150),
         an empty text becomes "null-string" (:172-182).
@@ -1216,7 +1219,7 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
         service: str | None = "Watchdog:",
         data: str = "Task has stalled - REBOOT",
     ) -> dict[str, Any]:
-        """Default: what RFM100_Tasks.c:1711-1716 sends before a reset."""
+        """Default: what Sources/RFM100_Tasks.c:1711-1716 sends before a reset."""
         message = self.debug_message(number, service, data)
         await self.broadcast(message)
         return message
@@ -1226,29 +1229,32 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
     ) -> dict[str, Any]:
         """The third stall since boot: this frame, 1 s, then a reset.
 
-        RFM100_Tasks.c:1711-1716; Number is the stalled task.
+        Sources/RFM100_Tasks.c:1711-1716; Number is the stalled task.
         """
         return await self.broadcast_debug(
             task, "Watchdog:", "Task has stalled - REBOOT"
         )
 
     async def broadcast_task_counters_normal(self) -> dict[str, Any]:
-        """Every 5-minute watchdog pass with no stall (RFM100_Tasks.c:1723-1730)."""
+        """A 5-minute watchdog pass with no stall.
+
+        Sources/RFM100_Tasks.c:1723-1730.
+        """
         return await self.broadcast_debug(
             0, "Watchdog:", "All task counters are normal"
         )
 
     async def broadcast_system_restart(self, remaining_ms: int = 900) -> dict[str, Any]:
-        """Socket_Task.c:2640-2644: while 0 < restartSystemTimer < 1000 ms.
+        """Sources/Socket_Task.c:2640-2644: while 0 < restartSystemTimer < 1000 ms.
 
-        SystemRestart and ClearFlash set the timer to 1000 (Socket_Task.c
+        SystemRestart and ClearFlash set the timer to 1000 (Sources/Socket_Task.c
         :1561-1566, 4631-4638), a firmware install to 2000 (:3986); Number
         is the time left.
         """
         return await self.broadcast_debug(remaining_ms, "Socket_Task", "SYSTEM RESTART")
 
     async def broadcast_firmware_install(self) -> list[dict[str, Any]]:
-        """UPDATE_COMMAND_INSTALL_FIRMWARE, Socket_Task.c:3959-3963."""
+        """UPDATE_COMMAND_INSTALL_FIRMWARE, Sources/Socket_Task.c:3959-3963."""
         context = "UPDATE_COMMAND_INSTALL_FIRMWARE"
         return [
             await self.broadcast_debug(0, context, text)
@@ -1259,7 +1265,10 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
         ]
 
     async def broadcast_forced_restart(self) -> dict[str, Any]:
-        """Socket_Task.c:3989: the restart timer did not fire; reset 1 s later."""
+        """The restart timer did not fire: reset 1 s later.
+
+        Sources/Socket_Task.c:3988-3991.
+        """
         return await self.broadcast_debug(
             0, "restartSystemTimer failed - Forcing restart...", ""
         )
@@ -1282,12 +1291,12 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
         return frames
 
     def time_change_message(self) -> dict[str, Any]:
-        """Event_Task.c:243-260 broadcastTimeChange(): no Seqno."""
+        """Sources/Event_Task.c:243-260 broadcastTimeChange(): no Seqno."""
         self._allocate()
         return {
             "ID": 0,
             "Service": "SystemPropertiesChanged",
-            # BuildSystemPropertiesObject(NEW_TIME), Socket_Task.c:8327-8337.
+            # BuildSystemPropertiesObject(NEW_TIME), Sources/Socket_Task.c:8327-8337.
             "PropertyList": {"CurrentTime": self.current_time()},
             "Status": "Success",
         }
@@ -1298,7 +1307,7 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
         return message
 
     async def minute(self) -> None:
-        """HandleMinuteChange(), Event_Task.c:556-645, as a client sees it.
+        """HandleMinuteChange(), Sources/Event_Task.c:556-645, as a client sees it.
 
         A sync attempt while unsynced (:572-587), then SystemPropertiesChanged
         with CurrentTime (:597), BroadcastMemory and BroadcastDiagnostics
@@ -1312,7 +1321,7 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
         await self.broadcast_diagnostics()
 
     async def ping(self, connection: int | None = None) -> None:
-        """Socket_Task.c:3343-3359: PingSeq counts per connection."""
+        """Sources/Socket_Task.c:3343-3359: PingSeq counts per connection."""
         for conn in self.connections:
             if conn.open and conn.json_enabled and connection in (None, conn.number):
                 conn.ping_seq += 1
@@ -1331,8 +1340,8 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
         """CurrentTime of every frame: the MQX clock minus the offset.
 
         mqxTime.SECONDS - effectiveGmtOffsetSeconds in pings and
-        ReportSystemProperties (Socket_Task.c:3355, 8336) and in debug,
-        memory and diagnostics frames (Event_Task.c:188, 301, 484).
+        ReportSystemProperties (Sources/Socket_Task.c:3355, 8336) and in debug,
+        memory and diagnostics frames (Sources/Event_Task.c:188, 301, 484).
         Unsynced: DEFAULT_SYSTEM_TIME + uptime - EffectiveTimeZone; after a
         sync: UTC.
         """

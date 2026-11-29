@@ -418,7 +418,7 @@ async def test_reboot_resets_hub_table_not_lamps(
 async def test_reboot_without_internet_keeps_first_system_time_zero(
     lc7001: LC7001Emulator,
 ) -> None:
-    """firstSystemTime stays 0 until a time sync (Event_Task.c:1047-1051)."""
+    """firstSystemTime stays 0 until a time sync (Sources/Event_Task.c:1047-1051)."""
     assert lc7001.diagnostics_message()["firstSystemTime"] == 0
     await lc7001.reboot(internet=True)
     assert lc7001.diagnostics_message()["firstSystemTime"] > 0
@@ -718,7 +718,7 @@ async def _set_zone(
 
 
 def _zone_changed(zid: int, power: bool, power_level: int) -> dict[str, Any]:
-    """The RF task's ZonePropertiesChanged (RFM100_Tasks.c:2766-2780)."""
+    """The RF task's ZonePropertiesChanged (Sources/RFM100_Tasks.c:2766-2780)."""
     return {
         "ZID": zid,
         "PropertyList": {"PowerLevel": power_level, "Power": power},
@@ -818,7 +818,7 @@ async def test_same_state_command_after_reboot_leaves_the_lamp_on(
 async def test_same_state_rules_of_a_dimmer(lc7001: LC7001Emulator) -> None:
     """Both on at the same level: dropped. Both off at another level: stored.
 
-    RFM100_Tasks.c:2712-2749: on at the same level sends no RF and no
+    Sources/RFM100_Tasks.c:2712-2749: on at the same level sends no RF and no
     broadcast; off with a new level sends no RF but stores the level and
     broadcasts it with Power false.
     """
