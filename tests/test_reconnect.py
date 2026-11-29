@@ -476,7 +476,8 @@ async def test_refresh_ends_quietly_on_a_socket_error(
 
     def recording_create(*args: Any, **kwargs: Any) -> asyncio.Task:
         task = create(*args, **kwargs)
-        tasks.append(task)
+        if task.get_name().startswith("legrand_rflc refresh "):
+            tasks.append(task)
         return task
 
     send = hub.send

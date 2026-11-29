@@ -21,6 +21,14 @@ COMMAND_TIMEOUT: Final = 5.0
 # before asking again for the missing zones, and again before giving up.
 REFRESH_RETRY: Final = 10.0
 
+# Seconds after a re-authentication within which the Reconciler must tell
+# whether the hub restarted; after that the hub's report wins ("unknown").
+# With a working time sync the first BroadcastDiagnostics comes 61-120 s
+# after the hub's timer task starts, plus the failed sync tries of an
+# unsynced tick (Sources/Event_Task.c:572-587, 642-643, 2562-2565; part 1,
+# W3), so 75 s is too short.
+VERDICT_CAP: Final = 210.0
+
 
 @dataclass
 class LegrandRFLCData:
