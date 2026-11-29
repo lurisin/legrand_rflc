@@ -388,6 +388,31 @@ async def test_last_restart_sensor_after_a_restart(
     }
 
 
+async def test_last_restart_sensor_keeps_the_restarts_zones(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """A later reconnection without restart: its verdict, the restart's zones."""
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    await _first_session(emulated)
+    await _reconnect_after(emulated, emulator.reboot)
+    await emulator.minute()
+    await _wait_reconciled(emulated)
+    restarted = _attributes(_last_restart(hass))
+
+    await _reconnect_after(emulated, emulator.drop)
+    await emulator.minute()
+    await _wait_reconciled(emulated)
+
+    attributes = _attributes(_last_restart(hass))
+    assert attributes["verdict"] == reboot.NOT_REBOOTED
+    assert attributes["detected_at"] != restarted["detected_at"]
+    assert attributes["reasserted_zones"] == [
+        emulated.entity_id(zid) for zid in ON_ZONES
+    ]
+    assert attributes["failed_reasserts"] == []
+
+
 async def test_last_restart_sensor_unknown_at_the_cap(
     hass: HomeAssistant, emulated_setup: EmulatedIntegration
 ) -> None:
