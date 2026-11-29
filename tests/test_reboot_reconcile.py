@@ -31,7 +31,11 @@ from homeassistant.exceptions import HomeAssistantError
 
 from custom_components.legrand_rflc import reboot
 from custom_components.legrand_rflc import reconcile as reconcile_module
-from custom_components.legrand_rflc.const import DOMAIN, REASSERT_CONFIRM
+from custom_components.legrand_rflc.const import (
+    COMMAND_TIMEOUT,
+    DOMAIN,
+    REASSERT_CONFIRM,
+)
 from custom_components.legrand_rflc.reconcile import Reconciler
 
 from .conftest import TIME_SCALE, EmulatedIntegration
@@ -40,6 +44,7 @@ from .lc7001_emulator import (
     SWITCH,
     VALID_TIME_MIN,
     EmulatedZone,
+    LC7001Emulator,
     ReplyRule,
 )
 
@@ -456,6 +461,79 @@ async def test_failed_reassert_is_reported(
     assert emulated.state(DIMMER_ON) == STATE_ON
 
 
+def _broadcast_for(
+    emulator: LC7001Emulator, zid: int, properties: dict[str, Any] | None
+) -> Any:
+    """Patch the hub's ZonePropertiesChanged for zid: properties, or none."""
+    original = emulator.broadcast_zone_changed
+
+    async def broadcast(z: int) -> None:
+        if z != zid:
+            await original(z)
+        elif properties is not None:
+            await emulator.broadcast(
+                {
+                    "ID": 0,
+                    "Service": "ZonePropertiesChanged",
+                    "ZID": z,
+                    "PropertyList": properties,
+                    "Status": "Success",
+                }
+            )
+
+    return patch.object(emulator, "broadcast_zone_changed", broadcast)
+
+
+@pytest.mark.parametrize(
+    ("properties", "lose_reply", "failure"),
+    [
+        (None, False, f"no confirmation from the hub within {REASSERT_CONFIRM} s"),
+        (None, True, f"no reply within {COMMAND_TIMEOUT} s"),
+        (
+            {"PowerLevel": LEVEL, "Power": False},
+            False,
+            f"no confirmation from the hub within {REASSERT_CONFIRM} s",
+        ),
+    ],
+    ids=["no-broadcast", "no-reply-no-broadcast", "power-false-broadcast"],
+)
+async def test_unconfirmed_reassert_is_reported(
+    hass: HomeAssistant,
+    emulated_setup: EmulatedIntegration,
+    caplog: pytest.LogCaptureFixture,
+    properties: dict[str, Any] | None,
+    lose_reply: bool,
+    failure: str,
+) -> None:
+    """Only a Power true from the hub confirms a re-assert.
+
+    A Success reply without it, no reply and no sign, or a Power false
+    broadcast (e.g. the hub storing a new level for a zone it believes off,
+    Sources/RFM100_Tasks.c:2730-2749): failed, with a WARNING.
+    """
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    await _first_session(emulated)
+    if lose_reply:
+        emulator.drop_replies(
+            lambda _conn, request: request.get("Service") == "SetZoneProperties"
+            and request.get("ZID") == DIMMER_ON
+        )
+    with _broadcast_for(emulator, DIMMER_ON, properties):
+        await _reconnect_after(emulated, lambda: emulator.reboot(internet=False))
+        await _wait_reconciled(emulated)
+
+    hall, lounge = (emulated.entity_id(zid) for zid in ON_ZONES)
+    info = _reconciler(emulated).restart_info
+    assert (info.reasserted_zones, info.failed_reasserts) == ([hall], [lounge])
+    warnings = _records(caplog, RECONCILE_LOGGER)
+    assert f"{lounge}: re-assert failed: {failure}" in warnings
+    assert warnings[-1] == (
+        "127.0.0.1: the hub restarted (tier R2) and forgot the zone states; "
+        f"re-asserted: {hall}; failed: {lounge}"
+    )
+
+
 async def test_restart_announced_before_the_drop_decides_at_authentication(
     hass: HomeAssistant,
     emulated_setup: EmulatedIntegration,
@@ -810,6 +888,34 @@ async def test_off_during_a_hold_is_on_then_off(
         other,
     ]
     assert emulated.state(zid) == STATE_OFF and not lamp.lamp_on
+
+
+async def test_off_during_a_hold_ignores_a_power_false_broadcast(
+    hass: HomeAssistant,
+    emulated_setup: EmulatedIntegration,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Step 1 waits for Power true; a Power false frame does not release it."""
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    hall = emulated.entity_id(SWITCH_ON)
+    await _first_session(emulated)
+    connection = await _reconnect_after(emulated, emulator.reboot)
+    await _wait_zones(emulated, {SWITCH_ON: HELD, DIMMER_ON: HELD})
+
+    with _broadcast_for(emulator, SWITCH_ON, {"PowerLevel": 100, "Power": False}):
+        start = asyncio.get_running_loop().time()
+        await _call_light(hass, SERVICE_TURN_OFF, hall)
+        elapsed = asyncio.get_running_loop().time() - start
+
+    assert [
+        p for z, p in _set_zone_requests(emulated, connection) if z == SWITCH_ON
+    ] == [{"Power": True}, {"Power": False}]
+    assert elapsed >= SCALED_REASSERT_CONFIRM, f"off after {elapsed:.3f} s"
+    assert _records(caplog, LIGHT_LOGGER) == [
+        f"{hall}: the hub did not show the light on within "
+        f"{REASSERT_CONFIRM} s; sending the off anyway"
+    ]
 
 
 @pytest.mark.parametrize("ending", ["report", "no-sign", "drop"])
