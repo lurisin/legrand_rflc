@@ -1,0 +1,355 @@
+"""The LC7001 emulator and the real hub.py, end to end.
+
+These tests check the emulator itself and give a passing control for each
+scenario that tests/test_reconnect_claims.py uses: if one of them fails, the
+harness is broken, not the integration.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+
+import pytest
+from homeassistant.components.light import ATTR_BRIGHTNESS
+from homeassistant.const import (
+    ATTR_ENTITY_ID,
+    SERVICE_TURN_OFF,
+    SERVICE_TURN_ON,
+    STATE_OFF,
+    STATE_ON,
+    STATE_UNAVAILABLE,
+)
+from homeassistant.core import HomeAssistant
+
+from custom_components.legrand_rflc.hub import Hub, hash_password
+
+from .conftest import (
+    MOCK_KEY_HEX,
+    SCALED_COMMAND_TIMEOUT,
+    EmulatedIntegration,
+)
+from .lc7001_emulator import (
+    AUTH_CHALLENGE,
+    AUTH_INVALID,
+    AUTH_OK,
+    GREETING,
+    LC7001Emulator,
+)
+
+
+async def _call_light(
+    hass: HomeAssistant, service: str, entity_id: str, **data: object
+) -> None:
+    await hass.services.async_call(
+        "light", service, {ATTR_ENTITY_ID: entity_id, **data}, blocking=True
+    )
+
+
+# ---- Setup ----
+
+
+async def test_setup_loads_every_zone(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """Entities come from ListZones/ReportZoneProperties over TCP."""
+    emulator = emulated_setup.emulator
+    assert emulated_setup.states() == {0: STATE_ON, 1: STATE_OFF, 2: STATE_ON}
+    state = hass.states.get(emulated_setup.entity_id(0))
+    assert state is not None
+    assert state.attributes[ATTR_BRIGHTNESS] == int(75 / 100 * 255)
+
+    # The config entry probes with a Connector first, then the Hub connects.
+    assert len(emulator.connections) == 2
+    assert not emulator.connections[0].open
+    hub_connection = emulator.connections[1].number
+    services = [f.message["Service"] for f in emulator.requests(connection=hub_connection)]
+    assert services.count("ListZones") == 2  # light and sensor platforms
+    assert services.count("ReportZoneProperties") == 3
+    assert "ReportSystemProperties" in services
+    assert emulated_setup.hub is not None
+    assert emulated_setup.hub.connected and emulated_setup.hub.authenticated
+
+
+@pytest.mark.parametrize(
+    "emulator_options", [{"key": bytes.fromhex(MOCK_KEY_HEX)}]
+)
+async def test_setup_with_password(
+    hass: HomeAssistant, emulated: EmulatedIntegration
+) -> None:
+    """The Hello V1 challenge, the response and [OK] work with a key."""
+    emulator = emulated.emulator
+    assert emulator.auth == AUTH_CHALLENGE
+    await emulated.async_setup(key_hex=MOCK_KEY_HEX)
+    assert emulated.states() == {0: STATE_ON, 1: STATE_OFF, 2: STATE_ON}
+    sent = [frame.raw for frame in emulator.sent if frame.connection == 2]
+    assert sent[0] == GREETING
+    assert AUTH_OK in sent
+    pre_auth = [f.raw for f in emulator.received if f.phase == "pre-auth"]
+    assert len(pre_auth) == 2  # one challenge response per connection
+    assert all(len(raw) == 32 for raw in pre_auth)
+
+
+@pytest.mark.parametrize(
+    "emulator_options",
+    [{"key": hash_password(b"other"), "auth_timeout": 0.05}],
+)
+async def test_wrong_password_is_rejected(lc7001: LC7001Emulator) -> None:
+    """A wrong key gets [INVALID]; Connector.loop raises Authenticator.Error."""
+    connector = Hub(
+        "127.0.0.1",
+        port=lc7001.port,
+        key=bytes.fromhex(MOCK_KEY_HEX),
+        loop_timeout=-1,
+        read_timeout=1.0,
+    )
+    with pytest.raises(Hub.Error):
+        await connector.loop()
+    assert AUTH_INVALID in [frame.raw for frame in lc7001.sent]
+
+
+# ---- Commands, broadcasts and the firmware's same-state rule ----
+
+
+async def test_command_switches_lamp_and_broadcasts(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """SetZoneProperties: Success reply, RF sent, ZonePropertiesChanged."""
+    emulator = emulated_setup.emulator
+    start = asyncio.get_running_loop().time()
+    await _call_light(hass, SERVICE_TURN_ON, emulated_setup.entity_id(1))
+    assert asyncio.get_running_loop().time() - start < SCALED_COMMAND_TIMEOUT
+    await emulated_setup.wait_states({1: STATE_ON})
+    assert emulator.zones[1].power and emulator.zones[1].lamp_on
+    assert emulator.rf(1, transmitted=True, power=True)
+
+    # The reply has no ZID and no PropertyList; the change is broadcast.
+    request = emulator.requests("SetZoneProperties", zid=1)[-1].message
+    reply = next(
+        f.message
+        for f in emulator.sent
+        if isinstance(f.message, dict) and f.message.get("ID") == request["ID"]
+    )
+    assert reply == {"ID": request["ID"], "Service": "SetZoneProperties", "Status": "Success"}
+    broadcast = [
+        f.message
+        for f in emulator.sent
+        if isinstance(f.message, dict)
+        and f.message.get("Service") == "ZonePropertiesChanged"
+    ]
+    assert broadcast[-1]["ZID"] == 1
+    assert broadcast[-1]["PropertyList"] == {"PowerLevel": 100, "Power": True}
+
+
+async def test_same_state_command_is_dropped(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """Off for a zone the hub believes off: Success, but no RF and no broadcast."""
+    emulator = emulated_setup.emulator
+    broadcasts_before = len(emulator.sent)
+    await _call_light(hass, SERVICE_TURN_OFF, emulated_setup.entity_id(1))
+    assert emulator.rf(1) == [emulator.rf_log[-1]]
+    assert not emulator.rf_log[-1].transmitted
+    assert not any(
+        isinstance(f.message, dict) and f.message.get("Service") == "ZonePropertiesChanged"
+        for f in emulator.sent[broadcasts_before:]
+    )
+    assert emulated_setup.state(1) == STATE_OFF
+
+
+async def test_dimmer_level_command(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """A brightness change on a dimmer that is on is transmitted."""
+    emulator = emulated_setup.emulator
+    await _call_light(
+        hass, SERVICE_TURN_ON, emulated_setup.entity_id(0), brightness=255
+    )
+    await emulated_setup.wait_until(lambda: emulator.zones[0].power_level == 100)
+    assert emulator.zones[0].lamp_level == 100
+    assert emulator.rf(0, transmitted=True, power_level=100)
+
+
+async def test_wall_switch_broadcast(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """A ZonePropertiesChanged broadcast updates the entity."""
+    await emulated_setup.emulator.wall_switch(2, False)
+    await emulated_setup.wait_states({2: STATE_OFF})
+
+
+async def test_diagnostic_broadcasts_reach_sensors(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """BroadcastMemory and BroadcastDiagnostics feed the hub sensors."""
+    emulator = emulated_setup.emulator
+    await emulator.minute()
+    free = "sensor.whole_house_lighting_controller_free_memory"
+    clients = "sensor.whole_house_lighting_controller_connected_clients"
+    firmware = "sensor.whole_house_lighting_controller_firmware_version"
+    await emulated_setup.wait_until(
+        lambda: all(
+            (state := hass.states.get(entity_id)) is not None
+            and state.state not in (STATE_UNAVAILABLE, "unknown")
+            for entity_id in (free, clients, firmware)
+        )
+    )
+    assert hass.states.get(free).state == str(emulator.free_memory)
+    assert hass.states.get(clients).state == "1"
+    assert hass.states.get(firmware).state == emulator.firmware_version
+
+
+async def test_debug_broadcast_shape(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """broadcastDebug has no Service: the Hub emits it only as ID:0."""
+    hub = emulated_setup.hub
+    assert hub is not None
+    received: list[dict] = []
+
+    async def on_broadcast(message: dict) -> None:
+        if "Context" in message:
+            received.append(message)
+
+    hub.on(hub.EVENT_BROADCAST, on_broadcast)
+    sent = await emulated_setup.emulator.broadcast_debug(3)
+    await emulated_setup.wait_until(lambda: received)
+    assert received == [sent]
+    assert received[0]["Context"] == "000000Debug Watchdog:"
+    assert received[0]["DebugStr"] == "Task has stalled - REBOOT"
+    assert "Service" not in received[0]
+    hub.off(hub.EVENT_BROADCAST, on_broadcast)
+
+
+# ---- Connection controls (passing controls for the claim tests) ----
+
+
+async def test_drop_and_reconnect_recovers(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """After a drop the Hub reconnects at once and refreshes every zone."""
+    emulator = emulated_setup.emulator
+    await emulator.drop()
+    conn = await emulator.wait_authenticated(3)
+    await emulated_setup.wait_hub_event("authenticated", 2)
+    # Slow on a574b66 (F1): wait for the whole refresh.
+    await emulator.wait_request(
+        "ReportZoneProperties", connection=conn.number, count=3, timeout=5.0
+    )
+    await emulated_setup.wait_states({0: STATE_ON, 1: STATE_OFF, 2: STATE_ON})
+    assert emulated_setup.hub.connected
+
+
+async def test_offline_then_online(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """Offline refuses connections (backoff); entities are unavailable."""
+    emulator = emulated_setup.emulator
+    async with emulator.offline():
+        await emulated_setup.wait_hub_event("disconnected", 1)
+        await emulated_setup.wait_states(
+            {0: STATE_UNAVAILABLE, 1: STATE_UNAVAILABLE, 2: STATE_UNAVAILABLE}
+        )
+        assert not emulated_setup.hub.connected
+        await asyncio.sleep(0.15)  # several refused attempts
+    assert len(emulator.connections) == 2  # refused attempts are not accepted
+    conn = await emulator.wait_authenticated(3)
+    await emulated_setup.wait_hub_event("authenticated", 2)
+    await emulator.wait_request(
+        "ReportZoneProperties", connection=conn.number, count=3, timeout=5.0
+    )
+    await emulated_setup.wait_states({0: STATE_ON, 1: STATE_OFF, 2: STATE_ON})
+
+
+async def test_reboot_resets_hub_table_not_lamps(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """A reboot: every zone off at 100 for the hub, lamps unchanged."""
+    emulator = emulated_setup.emulator
+    await emulator.minute()
+    assert emulator.msg_seqno == 2  # memory and diagnostics share Seqno
+    first_time = emulator.first_system_time
+    assert first_time > 0
+    boot = emulator.boot_count
+
+    await emulator.reboot()
+
+    assert emulator.boot_count == boot + 1
+    assert emulator.msg_seqno == 0
+    assert all(
+        not zone.power and zone.power_level == 100
+        for zone in emulator.zones.values()
+    )
+    assert emulator.zones[0].lamp_on and emulator.zones[0].lamp_level == 75
+    assert emulator.zones[2].lamp_on
+    assert emulator.first_system_time > first_time
+    assert emulator.memory_message()["Seqno"] == 1
+    assert emulator.diagnostics_message()["Seqno"] == 2
+
+    # After the reconnection the hub reports every zone off.
+    conn = await emulator.wait_authenticated(3)
+    await emulator.wait_request(
+        "ReportZoneProperties", connection=conn.number, count=3, timeout=5.0
+    )
+    reports = [
+        frame.message
+        for frame in emulator.sent
+        if frame.connection == conn.number
+        and isinstance(frame.message, dict)
+        and frame.message.get("Service") == "ReportZoneProperties"
+    ]
+    assert [r["PropertyList"]["Power"] for r in reports] == [False, False, False]
+    assert [r["PropertyList"]["PowerLevel"] for r in reports] == [100, 100, 100]
+
+
+@pytest.mark.parametrize("emulator_options", [{"internet": False}])
+async def test_reboot_without_internet_keeps_first_system_time_zero(
+    lc7001: LC7001Emulator,
+) -> None:
+    """firstSystemTime stays 0 until a time sync (assumption, see notes)."""
+    assert lc7001.diagnostics_message()["firstSystemTime"] == 0
+    await lc7001.reboot(internet=True)
+    assert lc7001.diagnostics_message()["firstSystemTime"] > 0
+
+
+async def test_silent_hub_triggers_read_timeout(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """With no pings the Hub gives up after its read timeout and reconnects.
+
+    The Hub reconnects at once, while the hub is still silent: that
+    connection gets its greeting when the hub talks again.
+    """
+    emulator = emulated_setup.emulator
+    emulator.silent = True
+    await emulated_setup.wait_hub_event("disconnected", 1, timeout=3.0)
+    await emulator.wait_connection(3)
+    await asyncio.sleep(0.05)
+    assert emulated_setup.event_count("authenticated") == 1
+    emulator.silent = False
+    await emulated_setup.wait_hub_event("authenticated", 2, timeout=3.0)
+    await emulated_setup.wait_states({0: STATE_ON, 1: STATE_OFF, 2: STATE_ON})
+
+
+async def test_frames_are_null_terminated_json(lc7001: LC7001Emulator) -> None:
+    """Raw socket check of the greeting and a reply."""
+    reader, writer = await asyncio.open_connection("127.0.0.1", lc7001.port)
+    try:
+        greeting = await asyncio.wait_for(reader.readuntil(b"\x00"), 1.0)
+        # The MAC JSON has no NUL: it arrives glued to the first ping.
+        assert greeting.startswith(b'{"MAC":"001122334455"}{')
+        writer.write(json.dumps({"ID": 7, "Service": "ListZones"}).encode() + b"\x00")
+        await writer.drain()
+        while True:
+            frame = json.loads((await asyncio.wait_for(reader.readuntil(b"\x00"), 1.0))[:-1])
+            if frame.get("ID") == 7:
+                break
+        assert frame == {
+            "ID": 7,
+            "Service": "ListZones",
+            "ZoneList": [{"ZID": 0}, {"ZID": 1}, {"ZID": 2}],
+            "Status": "Success",
+        }
+    finally:
+        writer.close()
+        await writer.wait_closed()

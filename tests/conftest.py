@@ -3,23 +3,48 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
-from collections.abc import Mapping
+from collections.abc import AsyncGenerator, Callable, Generator, Mapping
 from typing import Any, Final
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from homeassistant.const import CONF_AUTHENTICATION, CONF_HOST, CONF_MAC
+from homeassistant.config_entries import ConfigEntryState
+from homeassistant.const import (
+    CONF_AUTHENTICATION,
+    CONF_HOST,
+    CONF_MAC,
+    CONF_PORT,
+    STATE_UNAVAILABLE,
+)
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry as er
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.legrand_rflc.const import DOMAIN, LegrandRFLCData
+from custom_components.legrand_rflc import diagnostics as diagnostics_module
+from custom_components.legrand_rflc import light as light_module
+from custom_components.legrand_rflc import services as services_module
+from custom_components.legrand_rflc.const import (
+    COMMAND_TIMEOUT,
+    DOMAIN,
+    LegrandRFLCData,
+)
 from custom_components.legrand_rflc.hub import (
     Authenticator,
     Composer,
     Connector,
     Hub,
     Receiver,
+)
+
+from .lc7001_emulator import (
+    DIMMER,
+    HOST as EMULATED_HOST,
+    SWITCH,
+    EmulatedZone,
+    EmulatorTimeout,
+    LC7001Emulator,
 )
 
 INIT_PATCH: Final = "custom_components.legrand_rflc"
@@ -350,3 +375,288 @@ async def setup_integration(
     """
     await async_setup_with_hub(hass, mock_config_entry, mock_hub)
     return mock_hub
+
+
+# ---- LC7001 emulator harness ----
+#
+# These fixtures run the real hub.py Hub and the real integration against
+# LC7001Emulator (tests/lc7001_emulator.py) over a TCP socket on 127.0.0.1.
+# The HA test plugin blocks sockets unless a test asks for socket_enabled;
+# it then still allows connections to 127.0.0.1 only.
+
+# Every timeout of the integration modules is scaled by TIME_SCALE, so a 5 s
+# wait takes 0.15 s and the ratios between the waits stay as in production.
+TIME_SCALE: Final = 0.03
+# light.py _Switch._on_authenticated waits 5.0 s for each zone's reply.
+REFRESH_WAIT: Final = 5.0 * TIME_SCALE
+SCALED_COMMAND_TIMEOUT: Final = COMMAND_TIMEOUT * TIME_SCALE
+# Hub read timeout (20 s in production) and reconnect backoff cap.
+HUB_READ_TIMEOUT: Final = Receiver.READ_TIMEOUT * TIME_SCALE
+HUB_LOOP_TIMEOUT: Final = 0.05
+
+# Modules whose asyncio name is replaced by _ScaledAsyncio.
+_SCALED_MODULES: Final = (light_module, services_module, diagnostics_module)
+
+
+class _ScaledAsyncio:
+    """Stand-in for the asyncio module inside one integration module.
+
+    Only the delays of wait_for, timeout and sleep are scaled; everything
+    else is the real asyncio. asyncio.wait_for itself is never patched.
+    """
+
+    def __init__(self, scale: float) -> None:
+        self._scale = scale
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(asyncio, name)
+
+    def _scaled(self, delay: float | None) -> float | None:
+        return None if delay is None else delay * self._scale
+
+    def wait_for(self, aw: Any, timeout: float | None) -> Any:
+        return asyncio.wait_for(aw, self._scaled(timeout))
+
+    def timeout(self, delay: float | None) -> Any:
+        return asyncio.timeout(self._scaled(delay))
+
+    def sleep(self, delay: float, result: Any = None) -> Any:
+        return asyncio.sleep(self._scaled(delay), result)
+
+
+@pytest.fixture
+def scaled_timeouts() -> Generator[None]:
+    """Scale the waits of the integration modules by TIME_SCALE."""
+    with contextlib.ExitStack() as stack:
+        for module in _SCALED_MODULES:
+            if hasattr(module, "asyncio"):
+                stack.enter_context(
+                    patch.object(module, "asyncio", _ScaledAsyncio(TIME_SCALE))
+                )
+        yield
+
+
+def default_emulated_zones() -> list[EmulatedZone]:
+    """A dimmer that is on, a switch that is off, a switch that is on."""
+    return [
+        EmulatedZone(0, "Living Room", DIMMER, power=True, power_level=75),
+        EmulatedZone(1, "Kitchen", SWITCH, power=False),
+        EmulatedZone(2, "Porch", SWITCH, power=True),
+    ]
+
+
+@pytest.fixture
+def emulated_zones() -> list[EmulatedZone]:
+    """Zones of the emulated hub; override in a test module if needed."""
+    return default_emulated_zones()
+
+
+@pytest.fixture
+def emulator_options() -> dict[str, Any]:
+    """Keyword arguments for LC7001Emulator; override to change them."""
+    return {}
+
+
+@pytest.fixture
+async def lc7001(
+    socket_enabled: None,
+    emulated_zones: list[EmulatedZone],
+    emulator_options: dict[str, Any],
+) -> AsyncGenerator[LC7001Emulator]:
+    """A started LC7001Emulator, stopped (with all its tasks) at teardown."""
+    emulator = LC7001Emulator(emulated_zones, **emulator_options)
+    await emulator.start()
+    try:
+        yield emulator
+    finally:
+        await emulator.stop()
+
+
+class EmulatedIntegration:
+    """The integration, with the real Hub, set up against an emulator."""
+
+    def __init__(self, hass: HomeAssistant, emulator: LC7001Emulator) -> None:
+        self.hass = hass
+        self.emulator = emulator
+        self.entry: MockConfigEntry | None = None
+        self.hub: Hub | None = None
+        # (event name, loop time) for the Hub's connection events.
+        self.hub_events: list[tuple[str, float]] = []
+
+    # -- setup / teardown --
+
+    async def async_setup(
+        self,
+        *,
+        key_hex: str | None = None,
+        read_timeout: float = HUB_READ_TIMEOUT,
+        loop_timeout: float = HUB_LOOP_TIMEOUT,
+        wait: bool = True,
+    ) -> MockConfigEntry:
+        """Set up a config entry for the emulator; wait for every zone."""
+        data: dict[str, Any] = {
+            CONF_HOST: EMULATED_HOST,
+            CONF_PORT: self.emulator.port,
+            CONF_MAC: self.emulator.mac,
+        }
+        if key_hex is not None:
+            data[CONF_AUTHENTICATION] = key_hex
+        self.entry = MockConfigEntry(
+            domain=DOMAIN, title=EMULATED_HOST, data=data, unique_id=EMULATED_HOST
+        )
+        self.entry.add_to_hass(self.hass)
+
+        def make_hub(*args: Any, **kwargs: Any) -> Hub:
+            # READ_TIMEOUT and LOOP_TIMEOUT are bound as default arguments,
+            # so they can only be changed by passing them.
+            kwargs.setdefault("read_timeout", read_timeout)
+            kwargs.setdefault("loop_timeout", loop_timeout)
+            hub = Hub(*args, **kwargs)
+            self.hub = hub
+            for event in (
+                hub.EVENT_CONNECTED,
+                hub.EVENT_AUTHENTICATED,
+                hub.EVENT_DISCONNECTED,
+            ):
+                hub.on(event, self._recorder(event))
+            return hub
+
+        with patch(f"{INIT_PATCH}.Hub", make_hub):
+            await self.hass.config_entries.async_setup(self.entry.entry_id)
+        if wait:
+            await self.wait_zones_loaded()
+        await self.hass.async_block_till_done()
+        return self.entry
+
+    def _recorder(self, event: str) -> Callable[..., Any]:
+        async def record(*_args: Any) -> None:
+            self.hub_events.append((event, asyncio.get_running_loop().time()))
+
+        return record
+
+    async def async_teardown(self) -> None:
+        """Unload the entry: this cancels the hub loop task."""
+        if self.entry is not None and self.entry.state is ConfigEntryState.LOADED:
+            await self.hass.config_entries.async_unload(self.entry.entry_id)
+        await self.hass.async_block_till_done()
+
+    # -- lookups --
+
+    def _find_entity_id(self, zid: int) -> str | None:
+        return er.async_get(self.hass).async_get_entity_id(
+            "light", DOMAIN, f"{EMULATED_HOST}:{zid}"
+        )
+
+    def entity_id(self, zid: int) -> str:
+        entity_id = self._find_entity_id(zid)
+        if entity_id is None:
+            raise EmulatorTimeout(f"no light entity for zone {zid}")
+        return entity_id
+
+    def entity(self, zid: int) -> Any:
+        """The light entity object of a zone."""
+        return self.hass.data["light"].get_entity(self.entity_id(zid))
+
+    def state(self, zid: int) -> str | None:
+        """State of a zone's light; None while the entity does not exist."""
+        entity_id = self._find_entity_id(zid)
+        state = entity_id and self.hass.states.get(entity_id)
+        return state.state if state else None
+
+    def sensor_states(self) -> dict[str, str]:
+        return {
+            state.entity_id: state.state
+            for state in self.hass.states.async_all("sensor")
+            if state.entity_id.startswith("sensor.whole_house_lighting_controller")
+        }
+
+    def states(self) -> dict[int, str | None]:
+        return {zid: self.state(zid) for zid in self.emulator.zones}
+
+    def last_event_time(self, event: str) -> float:
+        return max(t for name, t in self.hub_events if name == event)
+
+    def event_count(self, event: str) -> int:
+        return sum(1 for name, _t in self.hub_events if name == event)
+
+    # -- waits (raise EmulatorTimeout, never AssertionError) --
+
+    async def wait_until(
+        self, predicate: Callable[[], Any], timeout: float = 2.0, what: str = ""
+    ) -> float:
+        """Poll predicate; return the loop time at which it became true."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while True:
+            if predicate():
+                return loop.time()
+            if loop.time() >= deadline:
+                raise EmulatorTimeout(what or repr(predicate))
+            await asyncio.sleep(0.002)
+
+    async def wait_zones_loaded(self, timeout: float = 2.0) -> float:
+        """Wait until every zone has an available light; return when."""
+        return await self.wait_until(
+            lambda: all(
+                self.state(zid) not in (None, STATE_UNAVAILABLE)
+                for zid in self.emulator.zones
+            ),
+            timeout,
+            "every zone loaded",
+        )
+
+    async def wait_states(
+        self, expected: Mapping[int, str], timeout: float = 2.0
+    ) -> float:
+        """Wait until the zones show these states; return when."""
+        return await self.wait_until(
+            lambda: all(self.state(zid) == value for zid, value in expected.items()),
+            timeout,
+            f"states {dict(expected)}",
+        )
+
+    async def wait_hub_event(
+        self, event: str, count: int, timeout: float = 2.0
+    ) -> float:
+        """Wait until the Hub emitted event count times; return when."""
+        await self.wait_until(
+            lambda: self.event_count(event) >= count, timeout, f"{count} x {event}"
+        )
+        return [t for name, t in self.hub_events if name == event][count - 1]
+
+
+@pytest.fixture
+async def emulated(
+    hass: HomeAssistant,
+    lc7001: LC7001Emulator,
+    scaled_timeouts: None,
+) -> AsyncGenerator[EmulatedIntegration]:
+    """The integration for lc7001, not set up yet; unloaded at teardown."""
+    integration = EmulatedIntegration(hass, lc7001)
+    try:
+        yield integration
+    finally:
+        await integration.async_teardown()
+
+
+@pytest.fixture
+async def emulated_setup(emulated: EmulatedIntegration) -> EmulatedIntegration:
+    """The integration set up against lc7001, every zone loaded."""
+    await emulated.async_setup()
+    return emulated
+
+
+def pending_reply_handlers(hub: Hub) -> list[str]:
+    """One-shot reply handlers waiting on an ID that was never sent.
+
+    Emitter.handle_send() registers once("ID:<n>") with n = hub._id + 1 and
+    then sends; _Sender.send() only increments _id when connected. A handler
+    left on a future ID receives the reply to whatever request is sent next.
+    Part 2 may restructure this; keep the definition here, in one place.
+    """
+    return sorted(
+        name
+        for name in hub._handlers  # noqa: SLF001
+        if name.startswith("ID:") and name != hub.EVENT_BROADCAST
+        and int(name[3:]) > hub._id  # noqa: SLF001
+    )
