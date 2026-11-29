@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -355,6 +356,28 @@ async def test_last_restart_sensor_from_the_seeded_clock(
     assert abs((shown - expected).total_seconds()) < 2
     assert emulator.uptime() > 1800
     assert _attributes(_last_restart(hass)) == NO_VERDICT
+
+    # A first sync long after the boot is not the boot: the estimate stays.
+    emulator.internet = True
+    await emulator.minute()
+    await _barrier(emulated)
+    assert emulator.first_system_time
+    assert dt_util.parse_datetime(_last_restart(hass).state) == shown
+
+
+async def test_boot_estimate_counts_the_time_since_the_frame(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """A seeded CurrentTime read 100 s ago: the boot is 100 s further back."""
+    marker = reboot.Marker(
+        current_time=reboot.SEEDED_TIME + 600,
+        current_time_monotonic=time.monotonic() - 100,
+        effective_tz=0,
+    )
+    estimate = _reconciler(emulated_setup)._boot_estimate(marker)  # noqa: SLF001
+    assert estimate is not None
+    expected = dt_util.utcnow() - timedelta(seconds=700)
+    assert abs((estimate - expected).total_seconds()) < 2
 
 
 async def test_last_restart_sensor_after_a_restart(
