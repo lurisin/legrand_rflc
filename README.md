@@ -243,7 +243,7 @@ An "off" for a held zone, for one whose re-assert is still pending, or, after a 
 
 - **An off at a wall switch can be reversed.** If someone turns a lamp off at its wall switch while Home Assistant is disconnected, and the hub restarts during that outage (before or after the press), Home Assistant never sees that off: the hub reports the zone off like every other zone after a restart, and the integration turns the lamp back on.
 - **A level set by another app right after a restart is not seen.** If another app sets a dimmer's level, or turns it off with a level, after the hub restarted and before Home Assistant reconnected, the hub only records that level: it believes the lamp off and sends nothing over the radio. Home Assistant then shows the dimmer off while it stays on, and an off from Home Assistant does not reach it. Turn it on and then off, or use the wall switch.
-- **A second restart is not always seen.** If the hub restarts again after a connection that dropped, and that connection ended before it could prove anything (for example before the hub's first minute broadcasts), the zones it had settled on are shown off as the hub reports them after 210 seconds, even if a lamp is still on, and nothing is sent for them. A warning lists them.
+- **A restart soon after a reconnection is not always seen.** A reconnection is settled only once its verdict is in, up to 210 seconds later. If the connection drops again before that and the hub restarts meanwhile, the zones that connection had already shown (reported, switched, commanded or re-asserted) are compared with it. If it ended before it could prove anything, for example before the hub's first minute broadcasts, those zones are shown off as the hub reports them after 210 seconds, even if a lamp is still on, and nothing is sent for them. A warning lists them. This also happens after a plain network drop: every zone that answered the reconnection counts as shown.
 - **After a Home Assistant restart (or a reload of the integration) the hub's report is used as it is**: nothing is remembered from before. If the hub restarted meanwhile, lamps that are still on are shown off, and an off from Home Assistant does not reach them. Turn them on and then off from Home Assistant, or use the wall switch, to bring the hub back in step.
 
 ### Where to see it
@@ -269,7 +269,7 @@ The log lines, from the `custom_components.legrand_rflc` loggers (`<host>` is th
 | WARNING | `light.lounge: re-assert failed: no confirmation from the hub within 10.0 s` |
 | WARNING | `<host>: cannot tell whether the hub restarted (no proof within 210.0 s); its report wins, nothing is re-asserted; shown as reported: light.hall` |
 | WARNING | `<host>: the hub had restarted (tier R3, proof after the 210.0 s limit); nothing was re-asserted. Shown off at the limit and maybe still on: light.hall` |
-| WARNING | `<host>: cannot tell whether the hub restarted again since the last connection (no proof within 210.0 s); its report wins, nothing is re-asserted; shown as reported: light.porch` |
+| WARNING | `<host>: cannot tell whether the hub restarted since the connection that last showed these zones (no proof within 210.0 s); its report wins, nothing is re-asserted; shown as reported: light.porch` |
 | WARNING | `light.hall: the hub did not show the light on within 10.0 s; sending the off anyway` |
 | WARNING | `<host>: hub watchdog: task 15 (cloud MQTT task) stalled, the hub is restarting` (task 16 is the cloud REST task) |
 | WARNING | `<host>: hub system restart: the hub is restarting` |

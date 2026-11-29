@@ -786,9 +786,10 @@ class Reconciler:
             return
         if applied:
             _LOGGER.warning(
-                "%s: cannot tell whether the hub restarted again since the "
-                "last connection (no proof within %s s); its report wins, "
-                "nothing is re-asserted; shown as reported: %s",
+                "%s: cannot tell whether the hub restarted since the "
+                "connection that last showed these zones (no proof within %s "
+                "s); its report wins, nothing is re-asserted; shown as "
+                "reported: %s",
                 self._hub.host(),
                 VERDICT_CAP,
                 ", ".join(applied),

@@ -1711,9 +1711,9 @@ async def test_zone_settled_before_a_drop_takes_the_hubs_report(
     }
     porch_id = emulated.entity_id(ZONE_OFF)
     assert (
-        "127.0.0.1: cannot tell whether the hub restarted again since the last "
-        f"connection (no proof within {MEDIUM_CAP} s); its report wins, nothing "
-        f"is re-asserted; shown as reported: {porch_id}"
+        "127.0.0.1: cannot tell whether the hub restarted since the connection "
+        f"that last showed these zones (no proof within {MEDIUM_CAP} s); its "
+        f"report wins, nothing is re-asserted; shown as reported: {porch_id}"
     ) in _records(caplog, RECONCILE_LOGGER)
 
 
@@ -1892,9 +1892,47 @@ async def test_second_restart_the_dropped_session_cannot_prove(
     assert porch.lamp_on and not porch.power
     assert emulated.state(ZONE_OFF) == STATE_OFF
     assert any(
-        "cannot tell whether the hub restarted again" in message
+        "since the connection that last showed these zones" in message
         for message in _records(caplog, RECONCILE_LOGGER)
     )
+
+
+async def test_restart_right_after_a_plain_reconnection_is_not_seen(
+    hass: HomeAssistant,
+    emulated_setup: EmulatedIntegration,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The accepted limit after a plain reconnection, before its verdict.
+
+    The connection drops and comes back; every zone reports as before and
+    is settled. It drops again before any minute tick, and the hub restarts
+    meanwhile. Its data cannot prove that restart, so at the cap the lamps
+    are shown off as reported while still on, and nothing is sent.
+    """
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    await _first_session(emulated)
+    with patch.object(reconcile_module, "VERDICT_CAP", MEDIUM_CAP):
+        await _outage(emulated)
+        await _wait_zones(emulated, dict.fromkeys(SHOWN, DONE))
+        connection = await _reconnect_after(emulated, emulator.reboot)
+        await emulator.minute()
+        await _wait_reconciled(emulated, 3)
+
+    assert _set_zone_requests(emulated, connection) == []
+    assert all(emulator.zones[zid].lamp_on for zid in ON_ZONES)
+    assert emulated.states() == dict.fromkeys(SHOWN, STATE_OFF)
+    ids = ", ".join(emulated.entity_id(zid) for zid in ON_ZONES)
+    assert _records(caplog, RECONCILE_LOGGER) == [
+        "127.0.0.1: cannot tell whether the hub restarted since the connection "
+        f"that last showed these zones (no proof within {MEDIUM_CAP} s); its "
+        f"report wins, nothing is re-asserted; shown as reported: {ids}",
+        "127.0.0.1: the hub restarted (tier R3) and forgot the zone states; "
+        "re-asserted: none; failed: none",
+    ]
+    # Against the baseline the restart is proved: logged, nothing to send.
+    info = _reconciler(emulated).restart_info
+    assert (info.verdict, info.tier) == (reboot.REBOOTED, reboot.TIER_FIRST_SYNC)
 
 
 async def test_restart_announced_later_covers_zones_settled_before(
