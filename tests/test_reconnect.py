@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import logging
 from typing import Any
 from unittest.mock import patch
@@ -230,6 +231,26 @@ async def test_connect_error_message(
 
     errors = [m for m in _messages(caplog, HUB_LOGGER) if m.startswith(prefix)]
     assert all("Errno" in message[len(prefix) :] for message in errors), errors
+
+
+async def test_socket_timeout_message(
+    hass: HomeAssistant,
+    emulated_setup: EmulatedIntegration,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """F4: a socket ETIMEDOUT is an OSError, not the hub's read timeout.
+
+    TimeoutError(ETIMEDOUT) is what a recv fails with after the TCP
+    retransmission or keepalive limits; asyncio stores it in the reader.
+    """
+    error = TimeoutError(errno.ETIMEDOUT, "Connection timed out")
+    emulated_setup.hub._reader.set_exception(error)  # noqa: SLF001
+    await emulated_setup.wait_hub_event("authenticated", 2, 3.0)
+
+    warnings = _messages(caplog, HUB_LOGGER)
+    assert f"OSError {error}" in warnings
+    assert not any("read timeout" in message for message in warnings)
+    assert "timeout during authentication" not in warnings
 
 
 # ---- light.py ----

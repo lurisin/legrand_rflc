@@ -17,8 +17,9 @@
 #   Connector.loop emits EVENT_CONNECTED inside the try whose finally emits
 #   EVENT_DISCONNECTED;
 #   Connector.loop catches TimeoutError before OSError (it is a subclass),
-#   logs it as a read timeout or an authentication timeout, and logs connect
-#   errors with host and port;
+#   logs it as a read timeout or an authentication timeout (a socket
+#   ETIMEDOUT, which has an errno, as an OSError), and logs connect errors
+#   with host and port;
 #   correct the AppContextId comment;
 #   otherwise vendored as-is to resolve PyPI install failures
 
@@ -824,9 +825,12 @@ class Connector(Authenticator):
                         try:
                             await self._emit(self.EVENT_CONNECTED)
                             return await self.session()
-                        except TimeoutError:
+                        except TimeoutError as error:
                             # before OSError: TimeoutError is an OSError
-                            if self._authenticated:
+                            if error.errno is not None:
+                                # from the socket (ETIMEDOUT), not wait_for
+                                _logger.warning("OSError %s", error)
+                            elif self._authenticated:
                                 _logger.warning(
                                     "no frame from the hub for %s s (read timeout)",
                                     self._read_timeout,
