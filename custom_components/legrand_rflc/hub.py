@@ -3,6 +3,12 @@
 # License: MIT (https://github.com/rtyle/lc7001/blob/master/LICENSE)
 # Modifications: redact key material (Keys property, challenge responses)
 #   from log output; add compose_trigger_ramp_all;
+#   add NotConnectedError: _Sender.send() raises it when not connected
+#   instead of logging a warning and returning;
+#   Emitter.handle_send() raises it before registering anything, removes its
+#   reply handler if send() raises, and returns a cancel() callable;
+#   Connector.loop drops the pending reply handlers (ID:<n>, n >= 1) when a
+#   connection ends, without calling them, before EVENT_DISCONNECTED;
 #   otherwise vendored as-is to resolve PyPI install failures
 
 """asyncio (aio) Legrand Adorne LC7001 Hub interface.
@@ -37,6 +43,10 @@ def _redact_frame(frame: bytes) -> str:
     """Decode a received frame for logging, masking any Keys value."""
     redacted = _KEYS_IN_FRAME.sub(rb"\1" + REDACTED.encode() + rb"\2", frame)
     return redacted.decode(errors="replace")
+
+
+class NotConnectedError(ConnectionError):
+    """A message cannot be sent: there is no connection to the hub."""
 
 
 def hash_password(data: bytes) -> bytes:
@@ -273,15 +283,17 @@ class _Sender(Composer):
         return message
 
     async def send(self, message: MutableMapping[str, Any]):
-        """Send a composed message with the next ID."""
+        """Send a composed message with the next ID.
+
+        Raise NotConnectedError if there is no connection."""
         writer = self._writer
         if writer is None:
-            _logger.warning("\t! %s", self._redact(message))
-        else:
-            self._id += 1
-            writer.write(self.wrap(self._id, message))
-            await writer.drain()
-            _logger.debug("\t< %s", self._redact(message))
+            _logger.debug("\t! %s", self._redact(message))
+            raise NotConnectedError("not connected to the hub")
+        self._id += 1
+        writer.write(self.wrap(self._id, message))
+        await writer.drain()
+        _logger.debug("\t< %s", self._redact(message))
 
 
 class _Inner:  # pylint: disable=too-few-public-methods
@@ -387,6 +399,11 @@ class _EventEmitter:
             self.outer().off(self._name, self._forward)
             if len(event) != 1 or event[0] is not self.NOTHING:
                 await self._handler(*event)
+
+        def cancel(self) -> None:
+            """Unregister, if the event was not emitted yet; never raises."""
+            with contextlib.suppress(ValueError):
+                self.outer().off(self._name, self._forward)
 
         def __init__(
             self, outer, name: str, handler: collections.abc.Awaitable
@@ -501,10 +518,38 @@ class Emitter(Receiver, _EventEmitter):
 
     async def handle_send(
         self, handler: collections.abc.Awaitable, message: MutableMapping
-    ):
-        """Handle the response from the message we will send."""
-        self.once(f"{self._ID}:{self._id + 1}", handler)
-        await self.send(message)
+    ) -> collections.abc.Callable[[], None]:
+        """Send message; pass the reply to it (and only that) to handler.
+
+        Raise NotConnectedError, with nothing registered, if not connected.
+        If send() raises, handler is unregistered and the error re-raised.
+        Return cancel(): it unregisters handler if the reply has not been
+        received yet. Call it when no longer waiting (timeout, cancellation);
+        it is idempotent and never raises. Pending handlers are also dropped,
+        without being called, when the connection ends (_drop_replies)."""
+        if self._writer is None:
+            _logger.debug("\t! %s", self._redact(message))
+            raise NotConnectedError("not connected to the hub")
+        # No await between registering and send() taking the ID.
+        once = self._Once(self, f"{self._ID}:{self._id + 1}", handler)
+        try:
+            await self.send(message)
+        except BaseException:
+            once.cancel()
+            raise
+        return once.cancel
+
+    def _drop_replies(self):
+        """Drop every handler waiting for a reply (ID:<n>, n >= 1).
+
+        Called when the connection ends: the hub replies only on the
+        connection that carried the request, so these replies cannot arrive.
+        The handlers are not called: a made-up reply would be taken for the
+        hub's, and some handlers raise (_Result) on any reply."""
+        for name in list(self._handlers):
+            prefix, _, number = name.partition(":")
+            if prefix == self._ID and number.isdigit() and int(number) >= 1:
+                del self._handlers[name]
 
     def __init__(self, read_timeout: float = Receiver.READ_TIMEOUT):
         Receiver.__init__(self, read_timeout)
@@ -761,6 +806,7 @@ class Connector(Authenticator):
                             _logger.warning("asyncio.TimeoutError")
                         finally:
                             self._reader, self._writer = None, None
+                            self._drop_replies()
                             await self._emit(self.EVENT_DISCONNECTED)
                 except OSError as error:
                     # connection error

@@ -291,11 +291,6 @@ async def test_f1_first_connection_is_not_affected(
 # ---- F2: one-shot reply handlers and the ZID ----
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="F2: a command while disconnected waits COMMAND_TIMEOUT",
-)
 async def test_f2_command_while_disconnected_fails_at_once(
     hass: HomeAssistant, emulated_setup: EmulatedIntegration
 ) -> None:
@@ -319,11 +314,6 @@ async def test_f2_command_while_disconnected_fails_at_once(
     assert error.value.translation_domain == DOMAIN
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="F2: handle_send while disconnected leaves a handler on the next ID",
-)
 async def test_f2_command_while_disconnected_leaves_no_reply_handler(
     hass: HomeAssistant, emulated_setup: EmulatedIntegration
 ) -> None:
@@ -340,11 +330,6 @@ async def test_f2_command_while_disconnected_leaves_no_reply_handler(
         assert pending_reply_handlers(hub) == []
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="F2: a handler stacked while disconnected gets another zone's reply",
-)
 async def test_f2_reply_handler_receives_only_its_own_reply(
     lc7001: LC7001Emulator,
 ) -> None:

@@ -93,6 +93,9 @@
         "command_timeout": {
             "message": "The hub did not confirm the command for {entity} in time"
         },
+        "not_connected": {
+            "message": "Cannot control {entity}: the hub is not connected"
+        },
         "no_hub_available": {
             "message": "No Legrand LC7001 hub is connected and authenticated"
         },

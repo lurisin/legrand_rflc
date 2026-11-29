@@ -12,6 +12,7 @@ from custom_components.legrand_rflc.hub import (
     REDACTED,
     Authenticator,
     Hub,
+    NotConnectedError,
     _redact_frame,
     hash_password,
 )
@@ -43,12 +44,14 @@ async def test_send_keys_redacted_from_log(caplog: pytest.LogCaptureFixture) -> 
 async def test_send_without_writer_redacts_keys(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """The warning logged when no connection exists also masks Keys."""
+    """The line logged when no connection exists also masks Keys."""
+    caplog.set_level(logging.DEBUG, logger=HUB_LOGGER)
     authenticator = Authenticator(key=KEY)
     message = authenticator.compose_keys(hash_password(b""), KEY)
     keys = message[Authenticator.PROPERTY_LIST][Authenticator.KEYS]
 
-    await authenticator.send(message)
+    with pytest.raises(NotConnectedError):
+        await authenticator.send(message)
 
     assert keys not in caplog.text
     assert REDACTED in caplog.text

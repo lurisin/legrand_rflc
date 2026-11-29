@@ -35,6 +35,7 @@ from custom_components.legrand_rflc.hub import (
     Composer,
     Connector,
     Hub,
+    NotConnectedError,
     Receiver,
 )
 
@@ -63,7 +64,21 @@ def auto_enable_custom_integrations(enable_custom_integrations: None) -> None:
 
 
 class MockHub:
-    """Mock Hub with real event emitting for testing."""
+    """Mock Hub with real event emitting for testing.
+
+    It keeps the contract of the real Hub (hub.py) that the integration
+    relies on:
+
+    * handle_send() and send() raise NotConnectedError when not connected;
+      handle_send() registers nothing then, and otherwise returns cancel();
+    * replies are firmware shaped (ID, Service, Status, fields) and go
+      through receive(): first the reply handler of their ID, then
+      "Service:<service>" and, when they carry a ZID, "Service:<service>:<zid>";
+    * disconnect() drops the pending reply handlers, without calling them,
+      before EVENT_DISCONNECTED.
+
+    Unlike the real Hub, a reply is received before handle_send() returns.
+    """
 
     # Mirror real event constants.
     EVENT_CONNECTED: Final = Connector.EVENT_CONNECTED
@@ -104,8 +119,13 @@ class MockHub:
         self._handlers: dict[str, list[Any]] = {}
         self._set_zone_response: Any = None
         self._ramp_all_response: Any = None
+        # ID of the last message sent, and the reply handlers by ID.
+        self._last_id = 0
+        self._reply_handlers: dict[int, Any] = {}
         # Every message passed to handle_send, in order.
         self.sent: list[dict[str, Any]] = []
+        # Every message passed to send, in order.
+        self.sent_plain: list[dict[str, Any]] = []
         # Set once loop() has emitted its events and their handlers are done.
         self.ready = asyncio.Event()
 
@@ -165,6 +185,12 @@ class MockHub:
 
     async def cancel(self) -> None:
         pass
+
+    async def disconnect(self) -> None:
+        """What Connector.loop does when a session ends."""
+        self._connected = False
+        self._reply_handlers.clear()
+        await self.emit(self.EVENT_DISCONNECTED)
 
     async def loop(self) -> str:
         # A real hub needs network round trips before it authenticates, so the
@@ -231,60 +257,82 @@ class MockHub:
 
     # --- Simulated request/response ---
 
+    def pending_replies(self) -> list[int]:
+        """IDs whose reply handler is still registered."""
+        return sorted(self._reply_handlers)
+
+    async def receive(self, message: dict[str, Any]) -> None:
+        """Do what Emitter.receive does with a message from the hub."""
+        handler = self._reply_handlers.pop(message.get("ID", 0), None)
+        if handler is not None:
+            await handler(message)
+        service = message.get(self.SERVICE)
+        if service is not None:
+            await self.emit(f"{self.SERVICE}:{service}", message)
+            if self.ZID in message:
+                await self.emit(
+                    f"{self.SERVICE}:{service}:{message[self.ZID]}", message
+                )
+
+    def _next_id(self) -> int:
+        if not self._connected:
+            raise NotConnectedError("not connected to the hub")
+        self._last_id += 1
+        return self._last_id
+
     async def handle_send(
         self, handler: Any, message: dict[str, Any]
-    ) -> None:
-        service = message.get(self.SERVICE, "")
+    ) -> Callable[[], None]:
+        _id = self._next_id()
+        self._reply_handlers[_id] = handler
         self.sent.append(message)
 
+        def cancel() -> None:
+            self._reply_handlers.pop(_id, None)
+
+        await self._respond(_id, message)
+        return cancel
+
+    async def send(self, message: dict[str, Any]) -> None:
+        _id = self._next_id()
+        self.sent_plain.append(message)
+        await self._respond(_id, message)
+
+    async def _respond(self, _id: int, message: dict[str, Any]) -> None:
+        """Reply to message as the hub does, unless told not to."""
+        service = message.get(self.SERVICE, "")
+        reply: dict[str, Any] = {"ID": _id, self.SERVICE: service}
+
         if service == "ListZones":
-            await handler(
-                {
-                    "Status": "Success",
-                    self.ZONE_LIST: [
-                        {self.ZID: z["zid"]} for z in self._zones
-                    ],
-                }
-            )
+            reply[self.ZONE_LIST] = [{self.ZID: z["zid"]} for z in self._zones]
+            reply["Status"] = "Success"
         elif service == "ReportZoneProperties":
             zid = message[self.ZID]
-            for z in self._zones:
-                if z["zid"] == zid:
-                    await handler(
-                        {
-                            "Status": "Success",
-                            self.ZID: zid,
-                            self.PROPERTY_LIST: z["properties"],
-                        }
-                    )
-                    return
-            await handler(
-                {
-                    "Status": "Error",
-                    "ErrorCode": "1",
-                    "ErrorText": "Zone not found",
-                }
-            )
+            zone = next((z for z in self._zones if z["zid"] == zid), None)
+            if zone is not None:
+                reply[self.ZID] = zid
+                reply[self.PROPERTY_LIST] = dict(zone["properties"])
+                reply["Status"] = "Success"
+            else:
+                # The firmware's error replies carry no ZID.
+                reply.update(
+                    {"Status": "Error", "ErrorCode": "1", "ErrorText": "Zone not found"}
+                )
         elif service == "SetZoneProperties":
             if self._set_zone_response is NO_REPLY:
                 return
-            if self._set_zone_response is not None:
-                await handler(self._set_zone_response)
-            else:
-                await handler({"Status": "Success"})
+            reply.update(self._set_zone_response or {"Status": "Success"})
         elif service == "TriggerRampAllCommand":
             if self._ramp_all_response is NO_REPLY:
                 return
             if self._ramp_all_response is not None:
-                await handler(self._ramp_all_response)
+                reply.update(self._ramp_all_response)
             else:
                 await self._ramp_all(message[self.POWER_LEVEL])
-                await handler({"Status": "Success"})
+                reply["Status"] = "Success"
         else:
-            await handler({"Status": "Success"})
-
-    async def send(self, message: Any) -> None:
-        pass
+            reply["Status"] = "Success"
+        await self.receive(reply)
 
 
 def make_zone(
@@ -650,9 +698,11 @@ def pending_reply_handlers(hub: Hub) -> list[str]:
     """One-shot reply handlers waiting on an ID that was never sent.
 
     Emitter.handle_send() registers once("ID:<n>") with n = hub._id + 1 and
-    then sends; _Sender.send() only increments _id when connected. A handler
-    left on a future ID receives the reply to whatever request is sent next.
-    Part 2 may restructure this; keep the definition here, in one place.
+    then sends, which takes that ID. A handler left on a future ID would
+    receive the reply to whatever request is sent next. On a574b66 that
+    happened for every handle_send() made while disconnected; now
+    handle_send() raises NotConnectedError before registering anything, so
+    this must stay empty. Keep the definition here, in one place.
     """
     return sorted(
         name

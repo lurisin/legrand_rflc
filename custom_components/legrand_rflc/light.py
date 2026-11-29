@@ -43,6 +43,8 @@ class _Switch(LightEntity):
         self._device_type: str = properties[hub.DEVICE_TYPE]
         self._attr_unique_id = f"{hub.host()}:{zid}"
         self._was_available: bool | None = None
+        # Replies awaited by commands in flight; failed on disconnect.
+        self._commands: set[asyncio.Future[None]] = set()
 
     @property
     def available(self) -> bool:
@@ -69,7 +71,7 @@ class _Switch(LightEntity):
             self._zone_properties_changed,
         )
         hub.on(hub.EVENT_CONNECTED, self._on_availability_changed)
-        hub.on(hub.EVENT_DISCONNECTED, self._on_availability_changed)
+        hub.on(hub.EVENT_DISCONNECTED, self._on_disconnected)
         hub.on(hub.EVENT_AUTHENTICATED, self._on_authenticated)
         hub.on(hub.EVENT_UNAUTHENTICATED, self._on_availability_changed)
 
@@ -82,13 +84,11 @@ class _Switch(LightEntity):
                 f"{hub.EVENT_ZONE_PROPERTIES_CHANGED}:{zid}",
                 self._zone_properties_changed,
             )
-        for event in (
-            hub.EVENT_CONNECTED,
-            hub.EVENT_DISCONNECTED,
-            hub.EVENT_UNAUTHENTICATED,
-        ):
+        for event in (hub.EVENT_CONNECTED, hub.EVENT_UNAUTHENTICATED):
             with contextlib.suppress(ValueError):
                 hub.off(event, self._on_availability_changed)
+        with contextlib.suppress(ValueError):
+            hub.off(hub.EVENT_DISCONNECTED, self._on_disconnected)
         with contextlib.suppress(ValueError):
             hub.off(hub.EVENT_AUTHENTICATED, self._on_authenticated)
 
@@ -106,6 +106,13 @@ class _Switch(LightEntity):
         """Handle hub connection/auth state changes."""
         self._log_availability()
         self.async_write_ha_state()
+
+    async def _on_disconnected(self, *_args: object) -> None:
+        """Fail the commands in flight: their replies can no longer arrive."""
+        for command in self._commands:
+            if not command.done():
+                command.set_exception(self._not_connected())
+        await self._on_availability_changed()
 
     async def _on_authenticated(self, *_args: object) -> None:
         """Handle (re)authentication — refresh zone state from hub."""
@@ -151,8 +158,48 @@ class _Switch(LightEntity):
         self._apply_properties(message)
         self.async_write_ha_state()
 
-    async def _async_await_reply(self, result: asyncio.Future[None]) -> None:
-        """Wait for the hub's reply to a command, but not forever."""
+    def _not_connected(self) -> HomeAssistantError:
+        return HomeAssistantError(
+            translation_domain=DOMAIN,
+            translation_key="not_connected",
+            translation_placeholders={"entity": self.entity_id or ""},
+        )
+
+    async def _async_command(self, message: dict, failed_key: str) -> None:
+        """Send a command and wait for the hub's reply, but not forever.
+
+        Fail at once with not_connected when the hub is not connected and
+        authenticated, or when the connection drops while waiting.
+        """
+        hub = self._hub
+        if not hub.authenticated:
+            # Before the (re)authentication the hub would swallow it.
+            raise self._not_connected()
+        result: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+
+        async def handle(reply: Mapping) -> None:
+            if result.done():
+                return
+            error = hub.StatusError(reply)
+            if error:
+                result.set_exception(
+                    HomeAssistantError(
+                        translation_domain=DOMAIN,
+                        translation_key=failed_key,
+                        translation_placeholders={
+                            "entity": self.entity_id or "",
+                            "error": str(error.args[2] or "hub error"),
+                        },
+                    )
+                )
+            else:
+                result.set_result(None)
+
+        try:
+            cancel = await hub.handle_send(handle, message)
+        except ConnectionError as err:  # NotConnectedError or a lost write
+            raise self._not_connected() from err
+        self._commands.add(result)
         try:
             await asyncio.wait_for(result, COMMAND_TIMEOUT)
         except TimeoutError as err:
@@ -161,33 +208,16 @@ class _Switch(LightEntity):
                 translation_key="command_timeout",
                 translation_placeholders={"entity": self.entity_id or ""},
             ) from err
+        finally:
+            self._commands.discard(result)
+            cancel()
 
     async def _async_switch(self, power: bool) -> None:
         """Send on/off command and await hub response."""
-        hub = self._hub
-        result: asyncio.Future[None] = asyncio.get_running_loop().create_future()
-
-        async def handle(message: Mapping) -> None:
-            error = hub.StatusError(message)
-            if error:
-                if not result.done():
-                    result.set_exception(
-                        HomeAssistantError(
-                            translation_domain=DOMAIN,
-                            translation_key="switch_failed",
-                            translation_placeholders={
-                                "entity": self.entity_id or "",
-                                "error": str(error.args[2] or "hub error"),
-                            },
-                        )
-                    )
-            elif not result.done():
-                result.set_result(None)
-
-        await hub.handle_send(
-            handle, hub.compose_set_zone_properties(self._zid, power=power)
+        await self._async_command(
+            self._hub.compose_set_zone_properties(self._zid, power=power),
+            "switch_failed",
         )
-        await self._async_await_reply(result)
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Turn on the light."""
@@ -241,26 +271,6 @@ class _Dimmer(_Switch):
 
     async def _async_dimmer(self, power: bool, **kwargs: Any) -> None:
         """Send dimmer command and await hub response."""
-        hub = self._hub
-        result: asyncio.Future[None] = asyncio.get_running_loop().create_future()
-
-        async def handle(message: Mapping) -> None:
-            error = hub.StatusError(message)
-            if error:
-                if not result.done():
-                    result.set_exception(
-                        HomeAssistantError(
-                            translation_domain=DOMAIN,
-                            translation_key="dimmer_failed",
-                            translation_placeholders={
-                                "entity": self.entity_id or "",
-                                "error": str(error.args[2] or "hub error"),
-                            },
-                        )
-                    )
-            elif not result.done():
-                result.set_result(None)
-
         properties: dict[str, object] = {"power": power}
         if ATTR_BRIGHTNESS in kwargs:
             brightness = self._from_ha(kwargs[ATTR_BRIGHTNESS])
@@ -272,11 +282,10 @@ class _Dimmer(_Switch):
             properties["ramp_rate"] = min(
                 max(int(change / kwargs[ATTR_TRANSITION]), 1), 100
             )
-        await hub.handle_send(
-            handle,
-            hub.compose_set_zone_properties(self._zid, **properties),
+        await self._async_command(
+            self._hub.compose_set_zone_properties(self._zid, **properties),
+            "dimmer_failed",
         )
-        await self._async_await_reply(result)
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Turn on the dimmer."""
