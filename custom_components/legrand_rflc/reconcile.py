@@ -23,6 +23,15 @@ read into a reboot.Marker.
   in the dropped session is carried into the baseline (the reset after it
   is unconditional). Once reconciled, the session is trusted and its frames
   update the baseline live (a sync within the boot is an update).
+* A zone that such a dropped session settled (a report applied, a
+  ZonePropertiesChanged with Power, an HA command, a re-assert confirmed)
+  is judged in the next session against that session instead, with one
+  _Judge per such session: a restart before it says nothing about what the
+  hub knows of the zone since. "not_rebooted" (and R0) against the baseline
+  holds for these too; an undecided judge at the cap lets the report win.
+* A restart is logged once, when a session is reconciled, with the
+  re-asserts of every session that judged it (_Report): a session that
+  finds it again against the same baseline after a drop adds to it.
 * After an "unknown" at the cap, decide() keeps running against the old
   baseline: a late proof of a restart sends nothing and logs one WARNING.
 
@@ -183,21 +192,52 @@ class RestartInfo:
 
 
 @dataclass(slots=True)
+class _Judge:
+    """The verdict for zones settled in a session that dropped.
+
+    Such a zone is judged with decide(marker, candidate), marker being the
+    candidate of the session that last settled it: whether the hub
+    restarted since then, not since the baseline.
+    """
+
+    marker: reboot.Marker
+    verdict: str | None = None
+    tier: str | None = None
+
+
+@dataclass(slots=True)
+class _Report:
+    """A restart found since the last trusted session, not yet reported.
+
+    It outlives a session that drops before its re-asserts are done, so
+    the next session that judges the same restart adds to it: one WARNING
+    per restart, with every zone re-asserted for it.
+    """
+
+    tier: str | None
+    reasserted: list[str] = field(default_factory=list)
+    failed: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True)
 class _Session:
     """Reconciliation state of one unreconciled session."""
 
     candidate: reboot.Marker
     zones: dict[int, str]
+    # The verdict against the baseline.
     verdict: str | None = None
     tier: str | None = None
+    # The zones settled in a session that dropped, and their judges; every
+    # other zone is judged against the baseline.
+    judges: dict[int, _Judge] = field(default_factory=dict)
+    others: list[_Judge] = field(default_factory=list)
     refresh_done: bool = False
     # Held reports by zone ID.
     held: dict[int, Mapping[str, Any]] = field(default_factory=dict)
     queue: deque[int] = field(default_factory=deque)
     in_flight: int | None = None
     confirmation: asyncio.Future[bool] | None = None
-    reasserted: list[str] = field(default_factory=list)
-    failed: list[str] = field(default_factory=list)
     # Zones whose refresh request has been written.
     requested: set[int] = field(default_factory=set)
 
@@ -252,6 +292,12 @@ class Reconciler:
         # Marker of the session that is not trusted (yet).
         self._candidate = reboot.Marker()
         self._session: _Session | None = None
+        # Zone ID -> candidate of the last unreconciled session in which
+        # HA settled the zone (a report applied, a Power broadcast, an HA
+        # command, a re-assert confirmed); cleared once a session is
+        # reconciled.
+        self._settled: dict[int, reboot.Marker] = {}
+        self._report: _Report | None = None
         # After "unknown" at the cap: (old baseline, entity ids whose
         # report was applied at the cap) for a late proof.
         self._late: tuple[reboot.Marker, list[str]] | None = None
@@ -339,12 +385,14 @@ class Reconciler:
         if self._session is not None:
             # Created from a report of this session: nothing to hold.
             self._session.zones[zid] = _DONE
+            self._settle(zid)
 
     @callback
     def unregister(self, zid: int) -> None:
         """Stop refreshing zone zid."""
         self._entities.pop(zid, None)
         self._superseded.pop(zid, None)
+        self._settled.pop(zid, None)
         self._waiting.discard(zid)
         if not self._waiting:
             self._all_reported.set()
@@ -383,7 +431,10 @@ class Reconciler:
         if session is None:
             return True
         state = session.zones.get(zid)
-        if state is None or state == _DONE:
+        if state is None:
+            return True
+        if state == _DONE:
+            self._settle(zid)
             return True
         if state == _REASSERTING:
             # The re-assert's own outcome decides; a Power true report is
@@ -396,13 +447,16 @@ class Reconciler:
         ):
             # HA shows it off, or the report proves activity since a boot.
             self._release(session, zid)
+            self._settle(zid)
             self._maybe_reconciled()
             return True
-        if session.verdict is None:
+        judge = session.judges.get(zid)
+        verdict = session.verdict if judge is None else judge.verdict
+        if verdict is None:
             session.held[zid] = message
             session.zones[zid] = _HELD
             return False
-        if session.verdict == reboot.REBOOTED:
+        if verdict == reboot.REBOOTED:
             if state != _QUEUED:
                 session.zones[zid] = _QUEUED
                 session.queue.append(zid)
@@ -410,6 +464,7 @@ class Reconciler:
             return False
         # not_rebooted, or unknown: the hub's report wins.
         session.zones[zid] = _DONE
+        self._settle(zid)
         self._maybe_reconciled()
         return True
 
@@ -428,6 +483,7 @@ class Reconciler:
         self._superseded.pop(zid, None)
         if session is None:
             return
+        self._settle(zid)
         if session.zones.get(zid) in (_NEW, _HELD, _QUEUED):
             self._release(session, zid)
             self._maybe_reconciled()
@@ -448,6 +504,7 @@ class Reconciler:
         session = self._session
         if session is None or (state := session.zones.get(zid)) is None:
             return None
+        self._settle(zid)
         if state == _REASSERTING:
             return OnThenOff(session.confirmation) if off else None
         if state == _DONE:
@@ -484,6 +541,11 @@ class Reconciler:
                 return
         if (entity := self._entities.get(zid)) is not None:
             entity.apply_report(kept)
+
+    def _settle(self, zid: int) -> None:
+        """HA has settled zone zid in this unreconciled session."""
+        if (session := self._session) is not None:
+            self._settled[zid] = session.candidate
 
     @staticmethod
     def _release(session: _Session, zid: int) -> None:
@@ -547,10 +609,18 @@ class Reconciler:
             self._refine_boot_estimate(self._baseline)
             return
         self._trusted = False
-        self._session = _Session(
+        self._session = session = _Session(
             candidate=self._candidate,
             zones=dict.fromkeys(self._entities, _NEW),
         )
+        # One judge per session that settled zones and dropped.
+        by_marker: dict[int, _Judge] = {}
+        for zid, marker in self._settled.items():
+            if zid in session.zones:
+                if (judge := by_marker.get(id(marker))) is None:
+                    judge = by_marker[id(marker)] = _Judge(marker)
+                    session.others.append(judge)
+                session.judges[zid] = judge
         self._waiting = set(self._entities)
         self._all_reported = asyncio.Event()
         if not self._waiting:
@@ -564,12 +634,17 @@ class Reconciler:
         self._cancel()
         self._superseded.clear()
         if (session := self._session) is not None:
-            if session.candidate.announced_restart and self._baseline is not None:
+            if session.candidate.announced_restart:
                 # The reset after an announcement is unconditional: any
-                # later session is with a new boot.
-                self._baseline.announced_restart = True
+                # later session is with a new boot, also for the zones
+                # settled in an earlier session.
+                for marker in (self._baseline, *self._settled.values()):
+                    if marker is not None:
+                        marker.announced_restart = True
             self._session = None
         # Held zones keep what HA shows; the next session decides again.
+        # The zones it settled are judged against it (self._settled), and
+        # a restart it found but did not report yet stays (self._report).
         self._trusted = False
         self._candidate = reboot.Marker()
         self._late = None
@@ -591,6 +666,9 @@ class Reconciler:
             if session is not None and session.verdict is None:
                 self._evaluate()
             elif self._trusted or session is not None:
+                if session is not None:
+                    # Zones judged against a session that dropped.
+                    self._evaluate()
                 # The boot of this marker is known.
                 self._refine_boot_estimate(marker)
                 if self._late is not None:
@@ -655,19 +733,136 @@ class Reconciler:
     # ---- the verdict ----
 
     def _evaluate(self) -> None:
+        """Run decide() for the baseline and every undecided judge."""
         session = self._session
-        if session is None or session.verdict is not None or self._baseline is None:
+        if session is None or self._baseline is None:
             return
-        verdict, tier = reboot.decide(self._baseline, session.candidate)
-        if verdict is not None:
-            self._decided(session, verdict, tier)
+        if session.verdict is None:
+            verdict, tier = reboot.decide(self._baseline, session.candidate)
+            if verdict is not None:
+                self._decided(session, verdict, tier)
+        for judge in session.others:
+            if self._session is not session:
+                return  # reconciled
+            if judge.verdict is not None:
+                continue
+            if session.verdict == reboot.NOT_REBOOTED or (
+                session.verdict == reboot.UNKNOWN and session.tier == reboot.TIER_MCUID
+            ):
+                # The same boot as the baseline, so as every session since;
+                # or another hub, about which nothing can be inferred.
+                verdict, tier = session.verdict, session.tier
+            else:
+                verdict, tier = reboot.decide(judge.marker, session.candidate)
+            if verdict is not None:
+                self._judged(session, judge, verdict, tier)
 
     async def _async_cap(self) -> None:
         await asyncio.sleep(VERDICT_CAP)
         self._cap_task = None
         session = self._session
-        if session is not None and session.verdict is None:
-            self._decided(session, reboot.UNKNOWN, None, at_cap=True)
+        if session is None:
+            return
+        # Zones settled in a session that dropped, still undecided.
+        applied: list[str] = []
+        for judge in session.others:
+            if judge.verdict is None:
+                judge.verdict = reboot.UNKNOWN
+                applied += self._decide_held(session, judge, reboot.UNKNOWN)
+        if session.verdict is None:
+            self._decided(session, reboot.UNKNOWN, None, at_cap=True, applied=applied)
+            return
+        if applied:
+            _LOGGER.warning(
+                "%s: cannot tell whether the hub restarted again since the "
+                "last connection (no proof within %s s); its report wins, "
+                "nothing is re-asserted; shown as reported: %s",
+                self._hub.host(),
+                VERDICT_CAP,
+                ", ".join(applied),
+            )
+        self._maybe_reconciled()
+
+    def _decide_held(
+        self, session: _Session, judge: _Judge | None, verdict: str
+    ) -> list[str]:
+        """The held zones of judge (None: the baseline) are decided.
+
+        "rebooted" queues their re-asserts; any other verdict applies their
+        reports. Return the entity ids whose report was applied.
+        """
+        zids = [zid for zid in sorted(session.held) if session.judges.get(zid) is judge]
+        applied: list[str] = []
+        for zid in zids:
+            message = session.held.pop(zid)
+            if verdict == reboot.REBOOTED:
+                session.zones[zid] = _QUEUED
+                session.queue.append(zid)
+                continue
+            session.zones[zid] = _DONE
+            self._settle(zid)
+            if (entity := self._entities.get(zid)) is not None:
+                entity.apply_report(message)
+                applied.append(entity.entity_id)
+        if verdict == reboot.REBOOTED:
+            self._start_worker()
+        return applied
+
+    def _maybe_cancel_cap(self, session: _Session) -> None:
+        """Cancel the cap once the baseline and every judge have decided."""
+        if (
+            self._cap_task is not None
+            and session.verdict is not None
+            and all(judge.verdict is not None for judge in session.others)
+        ):
+            self._cap_task.cancel()
+            self._cap_task = None
+
+    def _restart_found(self, session: _Session, tier: str | None) -> None:
+        """A "rebooted" verdict: report a new restart, or add to the last.
+
+        A restart found by a session that dropped before reporting it is
+        still the one this session finds against the same baseline: its
+        verdict line, detection time and boot estimate stay.
+        """
+        host = self._hub.host()
+        if self._report is not None:
+            _LOGGER.debug(
+                "%s: reconnection verdict: rebooted (tier %s), the restart "
+                "already found",
+                host,
+                tier,
+            )
+            return
+        self._report = _Report(tier)
+        _LOGGER.info(
+            "%s: reconnection verdict: %s (tier %s)", host, reboot.REBOOTED, tier
+        )
+        self._set_restart(
+            verdict=reboot.REBOOTED,
+            tier=tier,
+            detected_at=dt_util.utcnow(),
+            reasserted_zones=[],
+            failed_reasserts=[],
+            boot_estimate=self._boot_estimate(session.candidate),
+        )
+
+    def _judged(
+        self, session: _Session, judge: _Judge, verdict: str, tier: str | None
+    ) -> None:
+        """A judge of zones settled in a session that dropped has decided."""
+        judge.verdict, judge.tier = verdict, tier
+        _LOGGER.debug(
+            "%s: since a session that dropped: %s (tier %s)",
+            self._hub.host(),
+            verdict,
+            tier,
+        )
+        if verdict == reboot.REBOOTED:
+            self._restart_found(session, tier)
+        self._decide_held(session, judge, verdict)
+        self._maybe_cancel_cap(session)
+        self._maybe_reconciled()
 
     def _decided(
         self,
@@ -676,57 +871,53 @@ class Reconciler:
         tier: str | None,
         *,
         at_cap: bool = False,
+        applied: list[str] | None = None,
     ) -> None:
+        """The verdict against the baseline.
+
+        applied: entity ids already applied at the cap (other judges).
+        """
         host = self._hub.host()
         session.verdict, session.tier = verdict, tier
-        if self._cap_task is not None and not at_cap:
-            self._cap_task.cancel()
-            self._cap_task = None
+        if not at_cap:
+            self._maybe_cancel_cap(session)
+        if verdict == reboot.REBOOTED:
+            self._restart_found(session, tier)
+            self._decide_held(session, None, verdict)
+            self._maybe_reconciled()
+            return
+
         _LOGGER.info(
             "%s: reconnection verdict: %s (tier %s)",
             host,
             verdict,
             tier if tier is not None else f"none, {VERDICT_CAP} s limit",
         )
-        changes: dict[str, Any] = {
-            "verdict": verdict,
-            "tier": tier,
-            "detected_at": dt_util.utcnow(),
-            "reasserted_zones": [],
-            "failed_reasserts": [],
-        }
-        if verdict != reboot.NOT_REBOOTED or self._restart.boot_estimate is None:
-            # A new boot, or maybe one: only this session's data counts.
-            changes["boot_estimate"] = self._boot_estimate(session.candidate)
-        self._set_restart(**changes)
-
-        held = sorted(session.held)
-        if verdict == reboot.REBOOTED:
-            session.held.clear()
-            for zid in held:
-                session.zones[zid] = _QUEUED
-                session.queue.append(zid)
-            self._start_worker()
-        else:
-            applied: list[str] = []
-            for zid in held:
-                message = session.held.pop(zid)
-                session.zones[zid] = _DONE
-                if (entity := self._entities.get(zid)) is not None:
-                    entity.apply_report(message)
-                    applied.append(entity.entity_id)
-            if verdict == reboot.UNKNOWN:
-                _LOGGER.warning(
-                    "%s: cannot tell whether the hub restarted (%s); its report "
-                    "wins, nothing is re-asserted; shown as reported: %s",
-                    host,
-                    f"tier {tier}"
-                    if tier is not None
-                    else f"no proof within {VERDICT_CAP} s",
-                    ", ".join(applied) or "no zone was waiting",
-                )
-            if at_cap and self._baseline is not None:
-                self._late = (dataclasses.replace(self._baseline), applied)
+        if self._report is None:
+            # Otherwise a restart found since the baseline, not reported
+            # yet, stands: this session only could not prove it again.
+            changes: dict[str, Any] = {
+                "verdict": verdict,
+                "tier": tier,
+                "detected_at": dt_util.utcnow(),
+            }
+            if verdict != reboot.NOT_REBOOTED or self._restart.boot_estimate is None:
+                # Maybe a new boot: only this session's data counts.
+                changes["boot_estimate"] = self._boot_estimate(session.candidate)
+            self._set_restart(**changes)
+        applied = [*(applied or []), *self._decide_held(session, None, verdict)]
+        if verdict == reboot.UNKNOWN:
+            _LOGGER.warning(
+                "%s: cannot tell whether the hub restarted (%s); its report "
+                "wins, nothing is re-asserted; shown as reported: %s",
+                host,
+                f"tier {tier}"
+                if tier is not None
+                else f"no proof within {VERDICT_CAP} s",
+                ", ".join(applied) or "no zone was waiting",
+            )
+        if at_cap and self._baseline is not None:
+            self._late = (dataclasses.replace(self._baseline), applied)
         self._maybe_reconciled()
 
     def _evaluate_late(self, marker: reboot.Marker) -> None:
@@ -773,20 +964,27 @@ class Reconciler:
             or any(state in _PENDING for state in session.zones.values())
         ):
             return
-        if session.verdict == reboot.REBOOTED:
+        if (report := self._report) is not None:
+            # Once per restart, with the re-asserts of every session that
+            # judged it.
+            self._report = None
             _LOGGER.warning(
                 "%s: the hub restarted (tier %s) and forgot the zone states; "
                 "re-asserted: %s; failed: %s",
                 self._hub.host(),
-                session.tier,
-                ", ".join(session.reasserted) or "none",
-                ", ".join(session.failed) or "none",
+                report.tier,
+                ", ".join(report.reasserted) or "none",
+                ", ".join(report.failed) or "none",
             )
             self._set_restart(
-                reasserted_zones=list(session.reasserted),
-                failed_reasserts=list(session.failed),
+                reasserted_zones=list(report.reasserted),
+                failed_reasserts=list(report.failed),
             )
         self._session = None
+        self._settled.clear()
+        if self._cap_task is not None:
+            self._cap_task.cancel()
+            self._cap_task = None
         self._baseline = session.candidate
         self._trusted = True
         self._refine_boot_estimate(self._baseline)
@@ -862,10 +1060,17 @@ class Reconciler:
             session.in_flight = None
             session.zones[zid] = _DONE
             if failure is None:
-                session.reasserted.append(entity.entity_id)
+                self._settle(zid)
             else:
-                session.failed.append(entity.entity_id)
                 _LOGGER.warning("%s: re-assert failed: %s", entity.entity_id, failure)
+            if (report := self._report) is not None:
+                # A zone re-asserted again for the same restart: its last
+                # outcome counts.
+                for outcomes in (report.reasserted, report.failed):
+                    with contextlib.suppress(ValueError):
+                        outcomes.remove(entity.entity_id)
+                outcome = report.reasserted if failure is None else report.failed
+                outcome.append(entity.entity_id)
         self._worker_task = None
         self._maybe_reconciled()
 

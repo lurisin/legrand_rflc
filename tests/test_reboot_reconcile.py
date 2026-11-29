@@ -1560,6 +1560,386 @@ async def test_drop_during_a_reassert_keeps_the_baseline(
     assert emulator.zones[DIMMER_ON].power
 
 
+# ---- zones settled in a session that dropped ----
+#
+# A zone that an unreconciled session settled (report applied, Power
+# broadcast, HA command, re-assert confirmed) is judged in the next session
+# against that session, not against the baseline: a restart before it says
+# nothing about what the hub knows of the zone since.
+
+# A cap the scaled asyncio turns into 0.9 s: long enough for a minute tick
+# sent right after the reconnection to decide first.
+MEDIUM_CAP = 30.0
+
+
+def _restart_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        message
+        for message in _records(caplog, RECONCILE_LOGGER)
+        if ": the hub restarted (tier " in message
+    ]
+
+
+def _keep_open(emulated: EmulatedIntegration) -> ReplyRule:
+    """Never answer the porch's reports: the session waits for its refresh."""
+    return emulated.emulator.drop_replies(
+        lambda _conn, request: request.get("Service") == "ReportZoneProperties"
+        and request.get("ZID") == ZONE_OFF
+    )
+
+
+@pytest.mark.parametrize("how", ["wall", "command", "report"])
+async def test_zone_settled_before_a_drop_takes_the_hubs_report(
+    hass: HomeAssistant,
+    emulated_setup: EmulatedIntegration,
+    caplog: pytest.LogCaptureFixture,
+    how: str,
+) -> None:
+    """Settled after the restart, then off at the wall: not turned back on.
+
+    The hub restarts once. The next session sees the porch on (switched at
+    the wall, from HA, or reported on), and drops before its verdict. The
+    porch is then turned off at the wall, which looks like the boot
+    default. The session after that proves the restart against the
+    baseline, but the porch was settled after it: only the hall and the
+    lounge, still held, are re-asserted. No proof about the porch comes, so
+    its report wins at the cap.
+    """
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    porch = emulator.zones[ZONE_OFF]
+    await _first_session(emulated)
+
+    async def reboot() -> None:
+        if how == "report":
+            # Turned on at the wall after the restart, before HA is back.
+            emulator.hold_greeting = True
+            await emulator.reboot()
+            emulator.set_zone(ZONE_OFF, power=True, power_level=100)
+            emulator.release_greeting()
+        else:
+            await emulator.reboot()
+
+    with patch.object(reconcile_module, "VERDICT_CAP", MEDIUM_CAP):
+        await _reconnect_after(emulated, reboot)
+        await _wait_zones(emulated, {SWITCH_ON: HELD, DIMMER_ON: HELD, ZONE_OFF: DONE})
+        if how == "wall":
+            await emulator.wall_switch(ZONE_OFF, True, 100)
+        elif how == "command":
+            await _call_light(hass, SERVICE_TURN_ON, emulated.entity_id(ZONE_OFF))
+        await emulated.wait_states({ZONE_OFF: STATE_ON})
+        assert porch.lamp_on
+
+        connection = await _outage(emulated, {ZONE_OFF: {"power": False}})
+        await _wait_zones(emulated, {ZONE_OFF: HELD})
+        await emulator.minute()
+        await _wait_reconciled(emulated, 3)
+
+    assert _set_zone_requests(emulated, connection) == [
+        (SWITCH_ON, {"Power": True}),
+        (DIMMER_ON, {"Power": True, "PowerLevel": LEVEL}),
+    ]
+    assert not porch.lamp_on
+    assert emulated.states() == {
+        SWITCH_ON: STATE_ON,
+        DIMMER_ON: STATE_ON,
+        ZONE_OFF: STATE_OFF,
+    }
+    porch_id = emulated.entity_id(ZONE_OFF)
+    assert (
+        "127.0.0.1: cannot tell whether the hub restarted again since the last "
+        f"connection (no proof within {MEDIUM_CAP} s); its report wins, nothing "
+        f"is re-asserted; shown as reported: {porch_id}"
+    ) in _records(caplog, RECONCILE_LOGGER)
+
+
+@pytest.mark.parametrize("tier", ["R3", "R1", "R2"])
+async def test_zone_reasserted_before_a_drop_is_not_reasserted_again(
+    hass: HomeAssistant,
+    emulated_setup: EmulatedIntegration,
+    caplog: pytest.LogCaptureFixture,
+    tier: str,
+) -> None:
+    """One restart, re-asserted and confirmed, then a drop: no second on.
+
+    The session re-asserts the hall and the lounge and drops while it still
+    waits for the porch's report. The hall is turned off at the wall. The
+    next session finds the same restart against the baseline, but the hall
+    was settled after it, so its off wins: at once with R3 (same
+    firstSystemTime), at the cap otherwise. The restart is logged and
+    reported once, with both re-asserts.
+    """
+    caplog.set_level(logging.INFO, logger=RECONCILE_LOGGER)
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    hall = emulator.zones[SWITCH_ON]
+    await _first_session(emulated)
+    rule = _keep_open(emulated)
+    reboot_options: dict[str, Any] = {
+        "R3": {},
+        "R1": {"announce": "watchdog"},
+        "R2": {"internet": False},
+    }[tier]
+    with (
+        patch.object(reconcile_module, "REFRESH_RETRY", LONG_RETRY),
+        patch.object(reconcile_module, "VERDICT_CAP", MEDIUM_CAP),
+    ):
+        dropped = await _reconnect_after(
+            emulated, lambda: emulator.reboot(**reboot_options)
+        )
+        if tier == "R3":
+            await _wait_zones(emulated, {SWITCH_ON: HELD, DIMMER_ON: HELD})
+            await emulator.minute()
+        await _wait_zones(emulated, {SWITCH_ON: DONE, DIMMER_ON: DONE})
+        assert hall.power and hall.lamp_on
+        assert [z for z, _p in _set_zone_requests(emulated, dropped)] == list(
+            ON_ZONES
+        )
+        rule.active = False
+
+        connection = await _outage(emulated, {SWITCH_ON: {"power": False}})
+        if tier == "R3":
+            await emulator.minute()
+        await _wait_reconciled(emulated, 3)
+
+    assert _set_zone_requests(emulated, connection) == []
+    assert not hall.lamp_on
+    assert emulated.state(SWITCH_ON) == STATE_OFF
+    assert emulated.state(DIMMER_ON) == STATE_ON
+    ids = [emulated.entity_id(zid) for zid in ON_ZONES]
+    assert _records(caplog, RECONCILE_LOGGER, logging.INFO) == [
+        f"127.0.0.1: reconnection verdict: rebooted (tier {tier})"
+    ]
+    assert _restart_warnings(caplog) == [
+        f"127.0.0.1: the hub restarted (tier {tier}) and forgot the zone "
+        f"states; re-asserted: {', '.join(ids)}; failed: none"
+    ]
+    info = _reconciler(emulated).restart_info
+    assert (info.verdict, info.tier) == (reboot.REBOOTED, tier)
+    assert info.reasserted_zones == ids
+
+
+async def test_zone_settled_before_a_drop_without_restart_waits_no_cap(
+    hass: HomeAssistant,
+    emulated_setup: EmulatedIntegration,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Two drops, no restart: "not_rebooted" holds for the settled zones too.
+
+    The session that dropped settled the hall (reported on) but proved
+    nothing; the baseline's "not_rebooted" (R3) also covers every session
+    since, so the hall's off at the wall is shown at the minute tick.
+    """
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    await _first_session(emulated)
+    await _outage(emulated)
+    await _wait_zones(emulated, {SWITCH_ON: DONE, DIMMER_ON: DONE})
+    connection = await _outage(emulated, {SWITCH_ON: {"power": False}})
+    await _wait_zones(emulated, {SWITCH_ON: HELD})
+
+    await emulator.minute()
+    await emulated.wait_states({SWITCH_ON: STATE_OFF})
+    await _wait_reconciled(emulated)
+
+    assert _set_zone_requests(emulated, connection) == []
+    assert _records(caplog, RECONCILE_LOGGER) == []
+    assert _reconciler(emulated).restart_info.verdict == reboot.NOT_REBOOTED
+
+
+@pytest.mark.parametrize("proof", ["announced", "first-sync"])
+async def test_second_restart_after_a_settled_zone_is_reasserted(
+    hass: HomeAssistant,
+    emulated_setup: EmulatedIntegration,
+    caplog: pytest.LogCaptureFixture,
+    proof: str,
+) -> None:
+    """The session that settled the porch proves a later restart: re-asserted.
+
+    After the first restart the porch is switched on at the wall; the hub
+    then restarts again. The dropped session's own data proves that second
+    restart: its restart announcement (R1), or its firstSystemTime against
+    the next one (R3, after a minute tick in both sessions).
+    """
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    porch = emulator.zones[ZONE_OFF]
+    await _first_session(emulated)
+    rule = _keep_open(emulated)
+    with patch.object(reconcile_module, "REFRESH_RETRY", LONG_RETRY):
+        await _reconnect_after(emulated, emulator.reboot)
+        await _wait_zones(emulated, {SWITCH_ON: HELD, DIMMER_ON: HELD})
+        if proof == "first-sync":
+            await emulator.minute()
+            await _wait_zones(emulated, {SWITCH_ON: DONE, DIMMER_ON: DONE})
+        await emulator.wall_switch(ZONE_OFF, True, 100)
+        await emulated.wait_states({ZONE_OFF: STATE_ON})
+        rule.active = False
+        announce = "watchdog" if proof == "announced" else None
+        connection = await _reconnect_after(
+            emulated, lambda: emulator.reboot(announce=announce)
+        )
+        await emulator.minute()
+        await _wait_reconciled(emulated, 3)
+
+    requests = _set_zone_requests(emulated, connection)
+    assert (ZONE_OFF, {"Power": True, "PowerLevel": 100}) in requests
+    assert porch.power and porch.lamp_on
+    assert emulated.states() == dict.fromkeys(SHOWN, STATE_ON)
+    ids = [emulated.entity_id(zid) for zid in SHOWN]
+    warnings = _restart_warnings(caplog)
+    assert len(warnings) == 1, warnings
+    assert warnings[0].endswith(f"re-asserted: {', '.join(ids)}; failed: none")
+
+
+async def test_second_restart_the_dropped_session_cannot_prove(
+    hass: HomeAssistant,
+    emulated_setup: EmulatedIntegration,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The accepted limit: no proof of a second restart, the hub's report wins.
+
+    The porch was switched on at the wall in a session that dropped before
+    any minute tick, and the hub restarted again meanwhile. That session's
+    data cannot prove the second restart, so at the cap the porch is shown
+    off as reported while its lamp is still on, and nothing is sent for it.
+    """
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    porch = emulator.zones[ZONE_OFF]
+    await _first_session(emulated)
+    with patch.object(reconcile_module, "VERDICT_CAP", MEDIUM_CAP):
+        await _reconnect_after(emulated, emulator.reboot)
+        await _wait_zones(emulated, {SWITCH_ON: HELD, DIMMER_ON: HELD})
+        await emulator.wall_switch(ZONE_OFF, True, 100)
+        await emulated.wait_states({ZONE_OFF: STATE_ON})
+        connection = await _reconnect_after(emulated, emulator.reboot)
+        await emulator.minute()
+        await _wait_reconciled(emulated, 3)
+
+    assert [z for z, _p in _set_zone_requests(emulated, connection)] == list(
+        ON_ZONES
+    )
+    assert porch.lamp_on and not porch.power
+    assert emulated.state(ZONE_OFF) == STATE_OFF
+    assert any(
+        "cannot tell whether the hub restarted again" in message
+        for message in _records(caplog, RECONCILE_LOGGER)
+    )
+
+
+async def test_restart_announced_later_covers_zones_settled_before(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """An announcement in a later session that drops proves a restart for all.
+
+    The porch, settled in a session that dropped, is held in the next one
+    (the hub restarted unseen meanwhile, and it reports the boot default
+    while lit). That session sees a restart announcement and drops too: the
+    reset after it comes after the session that settled the porch, so the
+    porch is re-asserted.
+    """
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    porch = emulator.zones[ZONE_OFF]
+    await _first_session(emulated)
+    with patch.object(reconcile_module, "VERDICT_CAP", MEDIUM_CAP):
+        await _reconnect_after(emulated, emulator.reboot)
+        await _wait_zones(emulated, {SWITCH_ON: HELD, DIMMER_ON: HELD})
+        await emulator.wall_switch(ZONE_OFF, True, 100)
+        await emulated.wait_states({ZONE_OFF: STATE_ON})
+        await _reconnect_after(emulated, emulator.reboot)
+        await _wait_zones(emulated, {ZONE_OFF: HELD})
+        connection = await _reconnect_after(
+            emulated, lambda: emulator.reboot(announce="watchdog")
+        )
+        await _wait_reconciled(emulated)
+
+    requests = _set_zone_requests(emulated, connection)
+    assert [z for z, _p in requests] == [*ON_ZONES, ZONE_OFF]
+    assert porch.power and porch.lamp_on
+    assert emulated.states() == dict.fromkeys(SHOWN, STATE_ON)
+    info = _reconciler(emulated).restart_info
+    assert (info.verdict, info.tier) == (reboot.REBOOTED, reboot.TIER_ANNOUNCED)
+
+
+async def test_zone_is_judged_against_the_session_that_last_settled_it(
+    hass: HomeAssistant,
+    emulated_setup: EmulatedIntegration,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Two sessions drop in a row; the zone held in the second keeps the first.
+
+    The porch is settled (switched on at the wall) in a session with a
+    minute tick, after its restart was proved and re-asserted; it is then
+    turned off at the wall. The next session holds it and drops before any
+    minute tick. The session after that judges the porch against the one
+    that settled it: same firstSystemTime, so its off wins at the minute
+    tick, without waiting for the cap.
+    """
+    caplog.set_level(logging.INFO, logger=RECONCILE_LOGGER)
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    porch = emulator.zones[ZONE_OFF]
+    await _first_session(emulated)
+    rule = _keep_open(emulated)
+    with patch.object(reconcile_module, "REFRESH_RETRY", LONG_RETRY):
+        await _reconnect_after(emulated, emulator.reboot)
+        await _wait_zones(emulated, {SWITCH_ON: HELD, DIMMER_ON: HELD})
+        await emulator.minute()
+        await _wait_zones(emulated, {SWITCH_ON: DONE, DIMMER_ON: DONE})
+        await emulator.wall_switch(ZONE_OFF, True, 100)
+        await emulated.wait_states({ZONE_OFF: STATE_ON})
+        rule.active = False
+
+        second = await _outage(emulated, {ZONE_OFF: {"power": False}})
+        await _wait_zones(emulated, {ZONE_OFF: HELD})
+        third = await _reconnect_after(emulated, emulator.drop)
+        await _wait_zones(emulated, {ZONE_OFF: HELD})
+        await emulator.minute()
+        await emulated.wait_states({ZONE_OFF: STATE_OFF})
+        await _wait_reconciled(emulated)
+
+    assert _set_zone_requests(emulated, second) == []
+    assert _set_zone_requests(emulated, third) == []
+    assert not porch.lamp_on
+    assert emulated.states() == {
+        SWITCH_ON: STATE_ON,
+        DIMMER_ON: STATE_ON,
+        ZONE_OFF: STATE_OFF,
+    }
+    ids = [emulated.entity_id(zid) for zid in ON_ZONES]
+    assert _records(caplog, RECONCILE_LOGGER, logging.INFO) == [
+        "127.0.0.1: reconnection verdict: rebooted (tier R3)"
+    ]
+    assert _restart_warnings(caplog) == [
+        "127.0.0.1: the hub restarted (tier R3) and forgot the zone states; "
+        f"re-asserted: {', '.join(ids)}; failed: none"
+    ]
+
+
+async def test_reconciled_session_is_the_new_baseline(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """The restart's session reconciles: the next drop is judged against it."""
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    hall = emulator.zones[SWITCH_ON]
+    await _first_session(emulated)
+    await _reconnect_after(emulated, emulator.reboot)
+    await emulator.minute()
+    await _wait_reconciled(emulated)
+    assert not _reconciler(emulated)._settled  # noqa: SLF001
+
+    connection = await _outage(emulated, {SWITCH_ON: {"power": False}})
+    await emulator.minute()
+    await _wait_reconciled(emulated)
+
+    assert _set_zone_requests(emulated, connection) == []
+    assert not hall.lamp_on and emulated.state(SWITCH_ON) == STATE_OFF
+    assert _reconciler(emulated).restart_info.verdict == reboot.NOT_REBOOTED
+
+
 async def test_disconnect_cancels_the_verdict_cap(
     hass: HomeAssistant, emulated_setup: EmulatedIntegration
 ) -> None:
