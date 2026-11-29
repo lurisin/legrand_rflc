@@ -920,3 +920,63 @@ async def test_reboot_announces_the_restart(
             client, lc7001.broadcast_task_counters_normal, "debug"
         )
     assert frame["Context"] == "000000Debug Watchdog:"
+
+
+# ---- TriggerRampAllCommand ----
+
+
+async def _ramp_all(
+    client: RawClient, level: Any
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """TriggerRampAllCommand: its reply and the frames read before it."""
+    start = len(client.frames)
+    request_id = await client.send(
+        {"Service": "TriggerRampAllCommand", "PowerLevel": level}
+    )
+    reply = await client.wait(
+        lambda: next(
+            (f for f in client.frames[start:] if f.get("ID") == request_id), None
+        )
+    )
+    index = client.frames.index(reply)
+    before = [f for f in client.frames[start:index] if f.get("Service") != "ping"]
+    return reply, before
+
+
+def _ramp_all_frame(zid: int, power: bool, power_level: int) -> dict[str, Any]:
+    """HandleTargetValueAll()'s frame, in its key order."""
+    return {
+        "ID": 0,
+        "Service": "ZonePropertiesChanged",
+        "ZID": zid,
+        "PropertyList": {"PowerLevel": power_level, "Power": power},
+        "Status": "Success",
+    }
+
+
+async def test_ramp_all_broadcasts_every_zone_before_its_reply(
+    lc7001: LC7001Emulator,
+) -> None:
+    """One frame per zone with Power and PowerLevel, then the reply.
+
+    A switch is on above 49; a dimmer is on above 0 and keeps its level
+    unless the level is 100. Every lamp follows the multicast.
+    """
+    steps = [
+        (0, [(0, False, 75), (1, False, 100), (2, False, 100)]),
+        (30, [(0, True, 75), (1, False, 100), (2, False, 100)]),
+        (50, [(0, True, 75), (1, True, 100), (2, True, 100)]),
+        (100, [(0, True, 100), (1, True, 100), (2, True, 100)]),
+    ]
+    async with RawClient(lc7001) as client:
+        for level, expected in steps:
+            reply, before = await _ramp_all(client, level)
+            assert reply["Status"] == "Success"
+            assert before == [_ramp_all_frame(*zone) for zone in expected], level
+            keys = list(_ramp_all_frame(0, True, 1))
+            assert all(list(frame) == keys for frame in before)
+            lamps = [(z.zid, z.lamp_on, z.lamp_level) for z in lc7001.zones.values()]
+            assert lamps == expected
+        reply, before = await _ramp_all(client, 101)
+    assert reply["Status"] == "Error"
+    assert before == []

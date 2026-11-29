@@ -28,7 +28,7 @@ import copy
 import json
 import os
 import time
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Final
 
@@ -181,6 +181,14 @@ class SentFrame:
     raw: bytes
     message: Any
     time: float
+
+
+@dataclass
+class _Actions:
+    """What a request handler sends besides its reply, and when."""
+
+    before: list[Callable[[], Awaitable[None]]] = field(default_factory=list)
+    after: list[Callable[[], Awaitable[None]]] = field(default_factory=list)
 
 
 @dataclass
@@ -703,7 +711,7 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
             await self._reply(conn, request, reply)
             return
         reply["Service"] = service
-        after: list[Callable[[], Any]] = []
+        actions = _Actions()
         if conn.mode == AUTH_SETKEY and service != "SetSystemProperties":
             # Socket_Task.c ~5039: only SetSystemProperties/Keys in this mode.
             self._error(reply, "Only Keys may be set in this mode.", 3)
@@ -713,11 +721,17 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
                 self._error(reply, "Unknown 'Service'.", 4)
             else:
                 result = handler(conn, request, reply)
-                if result:
-                    after.extend(result)
+                if isinstance(result, _Actions):
+                    actions = result
+                elif result:
+                    actions.after.extend(result)
         reply.setdefault("Status", "Success")
+        # Socket_Task.c:3258-3303: frames queued while the request is handled
+        # go out before the reply, the handler's echo right after it.
+        for action in actions.before:
+            await action()
         await self._reply(conn, request, reply)
-        for action in after:
+        for action in actions.after:
             await action()
 
     @staticmethod
@@ -895,28 +909,61 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
             self.add_a_light = bool(properties["AddALight"])
 
     def _handle_TriggerRampAllCommand(self, conn, request, reply):  # noqa: N802
-        """HandleTargetValueAll(): one multicast for every zone."""
-        level = request.get("PowerLevel")
-        if not isinstance(level, int) or not 0 <= level <= MAX_POWER_LEVEL:
-            self._error(reply, "PowerLevel must be 0 - 100.", 14)
+        """Socket_Task.c:10930-11068: one RF multicast, then every zone.
+
+        HandleTargetValueAll() runs inside the request handler, so its
+        per-zone ZonePropertiesChanged frames (ID, Service, ZID, PropertyList
+        with PowerLevel and Power, Status) precede the reply. Only named
+        switches and dimmers: a switch is on above 49, a dimmer above 0 and
+        it takes the level only at 100. The multicast is sent whatever the
+        hub believes, so every lamp follows.
+        """
+        # Socket_Task.c:10946-10973.
+        if "PowerLevel" not in request:
+            self._error(reply, "No PowerLevel field", 14)
+            return None
+        level = request["PowerLevel"]
+        if not isinstance(level, int) or isinstance(level, bool):
+            self._error(reply, "PowerLevel is not an integer", 15)
+            return None
+        if not 0 <= level <= MAX_POWER_LEVEL:
+            self._error(reply, "Power Level must be between 0 - 100.", 16)
             return None
 
         async def ramp_all() -> None:
-            for zone in self.zones.values():
+            for zid in sorted(self.zones):
+                zone = self.zones[zid]
+                if not zone.name or zone.device_type not in (SWITCH, DIMMER):
+                    continue
                 if zone.device_type == SWITCH:
-                    power = level > 49
-                    new_level = MAX_POWER_LEVEL
+                    zone.power = level > 49
+                    if zone.power:
+                        zone.power_level = MAX_POWER_LEVEL
                 else:
-                    power = level > 0
-                    new_level = level if level == MAX_POWER_LEVEL else zone.power_level
+                    zone.power = level > 0
+                    if level == MAX_POWER_LEVEL:
+                        zone.power_level = level
+                zone.lamp_on = zone.power
+                zone.lamp_level = zone.power_level
                 self.rf_log.append(
-                    RFEvent(zone.zid, power, new_level, True, "ramp_all", conn.number)
+                    RFEvent(
+                        zid, zone.power, zone.power_level, True, "ramp_all", conn.number
+                    )
                 )
-                zone.power = zone.lamp_on = power
-                zone.power_level = zone.lamp_level = new_level
-                await self.broadcast_zone_changed(zone.zid)
+                await self.broadcast(
+                    {
+                        "ID": 0,
+                        "Service": "ZonePropertiesChanged",
+                        "ZID": zid,
+                        "PropertyList": {
+                            "PowerLevel": zone.power_level,
+                            "Power": zone.power,
+                        },
+                        "Status": "Success",
+                    }
+                )
 
-        return [ramp_all]
+        return _Actions(before=[ramp_all])
 
     def system_properties(self) -> dict[str, Any]:
         """PropertyList of ReportSystemProperties (Socket_Task.c ~8182)."""
