@@ -1,0 +1,867 @@
+"""Hub restarts across reconnections, end to end on the real hub.py.
+
+The Reconciler's verdict (reconcile.py), the holds and re-asserts of the
+light entities and the on-then-off for an off during a hold (light.py),
+against LC7001Emulator. The emulator keeps the hub's belief (zone.power)
+apart from the physical lamp (zone.lamp_on), and drops a command whose
+Power matches the hub's belief, as the firmware does.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+from homeassistant.const import (
+    ATTR_ENTITY_ID,
+    EVENT_STATE_CHANGED,
+    SERVICE_TURN_OFF,
+    SERVICE_TURN_ON,
+    STATE_OFF,
+    STATE_ON,
+    STATE_UNAVAILABLE,
+)
+from homeassistant.core import Event, HomeAssistant, callback
+
+from custom_components.legrand_rflc import reboot
+from custom_components.legrand_rflc import reconcile as reconcile_module
+from custom_components.legrand_rflc.const import DOMAIN
+from custom_components.legrand_rflc.reconcile import Reconciler
+
+from .conftest import EmulatedIntegration
+from .lc7001_emulator import (
+    DIMMER,
+    SWITCH,
+    VALID_TIME_MIN,
+    EmulatedZone,
+)
+
+RECONCILE_LOGGER = "custom_components.legrand_rflc.reconcile"
+LIGHT_LOGGER = "custom_components.legrand_rflc.light"
+
+SWITCH_ON = 0
+DIMMER_ON = 1
+ZONE_OFF = 2
+ON_ZONES = (SWITCH_ON, DIMMER_ON)
+# 75 -> HA brightness 191 -> 74: only the hub's raw level gives 75 back.
+LEVEL = 75
+# What HA shows before every outage.
+SHOWN = {SWITCH_ON: STATE_ON, DIMMER_ON: STATE_ON, ZONE_OFF: STATE_OFF}
+# A cap that the scaled asyncio turns into 0.3 s.
+SHORT_CAP = 10.0
+
+HELD = "held"
+QUEUED = "queued"
+REASSERTING = "reasserting"
+DONE = "done"
+
+
+@pytest.fixture
+def emulated_zones() -> list[EmulatedZone]:
+    """A switch on, a dimmer on at LEVEL, a dimmer off at 100."""
+    return [
+        EmulatedZone(SWITCH_ON, "Hall", SWITCH, power=True),
+        EmulatedZone(DIMMER_ON, "Lounge", DIMMER, power=True, power_level=LEVEL),
+        EmulatedZone(ZONE_OFF, "Porch", DIMMER, power=False, power_level=100),
+    ]
+
+
+# ---- helpers ----
+
+
+def _reconciler(emulated: EmulatedIntegration) -> Reconciler:
+    return emulated.entry.runtime_data.reconciler
+
+
+def _session_zones(emulated: EmulatedIntegration) -> dict[int, str] | None:
+    """Zone states of the unreconciled session; None once reconciled."""
+    session = _reconciler(emulated)._session  # noqa: SLF001
+    return None if session is None else dict(session.zones)
+
+
+def _set_zone_requests(
+    emulated: EmulatedIntegration, connection: int | None = None
+) -> list[tuple[int, dict]]:
+    return [
+        (frame.message["ZID"], frame.message["PropertyList"])
+        for frame in emulated.emulator.requests(
+            "SetZoneProperties", connection=connection
+        )
+    ]
+
+
+def _records(
+    caplog: pytest.LogCaptureFixture, logger: str, level: int = logging.WARNING
+) -> list[str]:
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == logger and record.levelno == level
+    ]
+
+
+async def _call_light(
+    hass: HomeAssistant, service: str, entity_id: str, **data: Any
+) -> None:
+    await hass.services.async_call(
+        "light", service, {ATTR_ENTITY_ID: entity_id, **data}, blocking=True
+    )
+
+
+class StateLog:
+    """Every state written for the light entities, per zone."""
+
+    def __init__(self, hass: HomeAssistant, emulated: EmulatedIntegration) -> None:
+        self._zids = {emulated.entity_id(zid): zid for zid in emulated.emulator.zones}
+        self.changes: list[tuple[int, str]] = []
+        self.remove = hass.bus.async_listen(EVENT_STATE_CHANGED, self._record)
+
+    @callback
+    def _record(self, event: Event) -> None:
+        zid = self._zids.get(event.data["entity_id"])
+        new_state = event.data["new_state"]
+        if zid is not None and new_state is not None:
+            self.changes.append((zid, new_state.state))
+
+    def states(self, zid: int) -> list[str]:
+        return [state for z, state in self.changes if z == zid]
+
+
+async def _first_session(emulated: EmulatedIntegration) -> reboot.Marker:
+    """A minute tick of the first session: firstSystemTime and counters."""
+    await emulated.emulator.minute()
+    reconciler = _reconciler(emulated)
+    await emulated.wait_until(
+        lambda: reconciler._baseline is not None  # noqa: SLF001
+        and reconciler._baseline.first_system_time,  # noqa: SLF001
+        what="baseline with firstSystemTime",
+    )
+    return reconciler._baseline  # noqa: SLF001
+
+
+async def _reconnect_after(
+    emulated: EmulatedIntegration, action: Callable[[], Awaitable[Any]]
+) -> int:
+    """Run action (a drop, an outage, a reboot); return the new connection."""
+    emulator = emulated.emulator
+    number = len(emulator.connections) + 1
+    authentications = emulated.event_count("authenticated")
+    await action()
+    await emulator.wait_authenticated(number)
+    await emulated.wait_hub_event("authenticated", authentications + 1)
+    return number
+
+
+async def _outage(
+    emulated: EmulatedIntegration, changes: dict[int, dict[str, Any]] | None = None
+) -> int:
+    """The hub unreachable (no reboot); changes made at the wall meanwhile."""
+    emulator = emulated.emulator
+
+    async def outage() -> None:
+        async with emulator.offline():
+            await emulated.wait_states(dict.fromkeys(SHOWN, STATE_UNAVAILABLE))
+            for zid, change in (changes or {}).items():
+                emulator.set_zone(zid, **change)
+
+    return await _reconnect_after(emulated, outage)
+
+
+async def _wait_zones(
+    emulated: EmulatedIntegration, expected: dict[int, str]
+) -> None:
+    await emulated.wait_until(
+        lambda: (zones := _session_zones(emulated)) is not None
+        and all(zones.get(zid) == state for zid, state in expected.items()),
+        what=f"session zones {expected}",
+    )
+
+
+async def _wait_reconciled(emulated: EmulatedIntegration, timeout: float = 2.0) -> None:
+    await emulated.wait_until(
+        lambda: _session_zones(emulated) is None, timeout, "session reconciled"
+    )
+
+
+def _record_sends(emulated: EmulatedIntegration) -> list[tuple[float, dict]]:
+    """Record (loop time, message) of every request the Hub writes."""
+    hub = emulated.hub
+    sent: list[tuple[float, dict]] = []
+    send = hub.send
+
+    async def recording_send(message: dict) -> None:
+        sent.append((asyncio.get_running_loop().time(), dict(message)))
+        await send(message)
+
+    patcher = patch.object(hub, "send", recording_send)
+    patcher.start()
+    emulated.stop_patches = getattr(emulated, "stop_patches", [])
+    emulated.stop_patches.append(patcher.stop)
+    return sent
+
+
+def _record_power_on(emulated: EmulatedIntegration, zid: int) -> list[float]:
+    """Loop times at which the Hub read a Power true broadcast for zid."""
+    hub = emulated.hub
+    times: list[float] = []
+
+    async def record(message: dict) -> None:
+        if message.get("PropertyList", {}).get("Power") is True:
+            times.append(asyncio.get_running_loop().time())
+
+    hub.on(f"{hub.EVENT_ZONE_PROPERTIES_CHANGED}:{zid}", record)
+    return times
+
+
+@pytest.fixture
+async def emulated_rec(emulated_setup: EmulatedIntegration) -> Any:
+    """emulated_setup, with the send recorders undone at teardown."""
+    yield emulated_setup
+    for stop in getattr(emulated_setup, "stop_patches", []):
+        stop()
+
+
+# ---- first connection ----
+
+
+async def test_first_connection_uses_the_hub_and_records_the_baseline(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """At HA start: hub states as they are, a baseline, no hold."""
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    reconciler = _reconciler(emulated)
+    baseline = await _first_session(emulated)
+
+    assert emulated.states() == SHOWN
+    assert reconciler._session is None  # noqa: SLF001
+    assert reconciler._trusted  # noqa: SLF001
+    assert baseline.current_time is not None
+    assert baseline.current_time >= VALID_TIME_MIN
+    assert baseline.effective_tz == 0
+    assert baseline.first_system_time == emulator.first_system_time
+    assert baseline.mcuid == emulator.mcuid
+    assert baseline.malloc_count is not None and baseline.free_count is not None
+    assert _set_zone_requests(emulated) == []
+    info = reconciler.restart_info
+    assert info.verdict is None
+    assert info.boot_estimate == datetime.fromtimestamp(
+        emulator.first_system_time, tz=UTC
+    )
+    assert info.diagnostic_errors == dict.fromkeys(
+        reconcile_module.DIAGNOSTIC_ERRORS, 0
+    )
+
+
+# ---- reboot ----
+
+
+@pytest.mark.parametrize(
+    ("internet", "tier"),
+    [(True, reboot.TIER_FIRST_SYNC), (False, reboot.TIER_SEEDED_CLOCK)],
+    ids=["internet-first-diagnostics", "no-internet-system-properties"],
+)
+async def test_reboot_reasserts_the_zones_the_hub_forgot(
+    hass: HomeAssistant,
+    emulated_setup: EmulatedIntegration,
+    caplog: pytest.LogCaptureFixture,
+    internet: bool,
+    tier: str,
+) -> None:
+    """HA keeps showing the lamps on; each is re-asserted once, at its level.
+
+    With internet the boot syncs at once, so the verdict waits for the first
+    BroadcastDiagnostics (R3). Without, the ReportSystemProperties reply
+    already shows a freshly seeded clock (R2).
+    """
+    caplog.set_level(logging.INFO, logger=RECONCILE_LOGGER)
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    await _first_session(emulated)
+    log = StateLog(hass, emulated)
+
+    connection = await _reconnect_after(
+        emulated, lambda: emulator.reboot(internet=internet)
+    )
+    if internet:
+        await _wait_zones(
+            emulated, {SWITCH_ON: HELD, DIMMER_ON: HELD, ZONE_OFF: DONE}
+        )
+        assert emulated.states() == SHOWN
+        assert _set_zone_requests(emulated, connection) == []
+        await emulator.minute()
+    await _wait_reconciled(emulated)
+
+    assert _set_zone_requests(emulated, connection) == [
+        (SWITCH_ON, {"Power": True}),
+        (DIMMER_ON, {"Power": True, "PowerLevel": LEVEL}),
+    ]
+    assert emulated.states() == SHOWN
+    for zid in ON_ZONES:
+        assert STATE_OFF not in log.states(zid), log.states(zid)
+    hall, lounge, porch = (emulator.zones[zid] for zid in (0, 1, 2))
+    assert hall.power and lounge.power and lounge.power_level == LEVEL
+    assert not porch.power and not porch.lamp_on
+
+    ids = [emulated.entity_id(zid) for zid in ON_ZONES]
+    assert _records(caplog, RECONCILE_LOGGER, logging.INFO) == [
+        f"127.0.0.1: reconnection verdict: rebooted (tier {tier})"
+    ]
+    assert _records(caplog, RECONCILE_LOGGER) == [
+        f"127.0.0.1: the hub restarted (tier {tier}) and forgot the zone "
+        f"states; re-asserted: {', '.join(ids)}; failed: none"
+    ]
+    info = _reconciler(emulated).restart_info
+    assert (info.verdict, info.tier) == (reboot.REBOOTED, tier)
+    assert info.reasserted_zones == ids
+    assert info.failed_reasserts == []
+    assert info.detected_at is not None
+    assert info.boot_estimate is not None
+
+    # The hub believes them on again: an off really turns them off.
+    for zid in ON_ZONES:
+        await _call_light(hass, SERVICE_TURN_OFF, emulated.entity_id(zid))
+    await emulated.wait_states({SWITCH_ON: STATE_OFF, DIMMER_ON: STATE_OFF})
+    assert not hall.lamp_on and not lounge.lamp_on
+    assert len(_set_zone_requests(emulated, connection)) == 4
+
+
+@pytest.mark.parametrize(
+    "emulator_options",
+    [{"broadcast_before_reply": True}, {"broadcast_before_reply": False}],
+    ids=["broadcast-first", "reply-first"],
+)
+async def test_reassert_is_confirmed_in_either_order(
+    hass: HomeAssistant,
+    emulated_setup: EmulatedIntegration,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The ZID listener is registered before the send: both orders confirm."""
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    await _first_session(emulated)
+    connection = await _reconnect_after(
+        emulated, lambda: emulator.reboot(internet=False)
+    )
+    await _wait_reconciled(emulated)
+
+    assert len(_set_zone_requests(emulated, connection)) == 2
+    info = _reconciler(emulated).restart_info
+    assert info.reasserted_zones == [emulated.entity_id(zid) for zid in ON_ZONES]
+    assert info.failed_reasserts == []
+    assert not any("re-assert failed" in m for m in _records(caplog, RECONCILE_LOGGER))
+
+
+async def test_reassert_runs_one_zone_at_a_time(
+    hass: HomeAssistant, emulated_rec: EmulatedIntegration
+) -> None:
+    """The next zone is sent only once the previous one is confirmed."""
+    emulated = emulated_rec
+    emulator = emulated.emulator
+    await _first_session(emulated)
+    emulator.rf_broadcast_delay = 0.05  # the RF task is busy: reply first
+    sent = _record_sends(emulated)
+    confirmed = _record_power_on(emulated, SWITCH_ON)
+    await _reconnect_after(emulated, lambda: emulator.reboot(internet=False))
+    await _wait_reconciled(emulated)
+
+    sends = [
+        (t, message["ZID"])
+        for t, message in sent
+        if message.get("Service") == "SetZoneProperties"
+    ]
+    assert [zid for _t, zid in sends] == [SWITCH_ON, DIMMER_ON]
+    assert len(confirmed) == 1
+    assert sends[1][0] > confirmed[0]
+
+
+async def test_failed_reassert_is_reported(
+    hass: HomeAssistant,
+    emulated_setup: EmulatedIntegration,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """No reply for the dimmer's re-assert: one attempt, listed as failed."""
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    await _first_session(emulated)
+    reconciler = _reconciler(emulated)
+    changes: list[reconcile_module.RestartInfo] = []
+    remove = reconciler.async_add_listener(
+        lambda: changes.append(reconciler.restart_info)
+    )
+    emulator.drop_replies(
+        lambda _conn, request: request.get("Service") == "SetZoneProperties"
+        and request.get("ZID") == DIMMER_ON
+    )
+    connection = await _reconnect_after(
+        emulated, lambda: emulator.reboot(internet=False)
+    )
+    await _wait_reconciled(emulated)
+    remove()
+
+    assert [z for z, _p in _set_zone_requests(emulated, connection)] == list(
+        ON_ZONES
+    )
+    hall, lounge = (emulated.entity_id(zid) for zid in ON_ZONES)
+    assert _records(caplog, RECONCILE_LOGGER) == [
+        f"{lounge}: re-assert failed: no reply within 5.0 s",
+        "127.0.0.1: the hub restarted (tier R2) and forgot the zone states; "
+        f"re-asserted: {hall}; failed: {lounge}",
+    ]
+    info = reconciler.restart_info
+    assert (info.reasserted_zones, info.failed_reasserts) == ([hall], [lounge])
+    # The listener saw the verdict, then the re-assert result.
+    assert changes[0].verdict == reboot.REBOOTED
+    assert changes[-1].failed_reasserts == [lounge]
+    # HA keeps showing it on: the lamp is on, whatever the hub believes.
+    assert emulated.state(DIMMER_ON) == STATE_ON
+
+
+async def test_restart_announced_before_the_drop_decides_at_authentication(
+    hass: HomeAssistant,
+    emulated_setup: EmulatedIntegration,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A watchdog REBOOT frame in the trusted session: R1, no minute needed."""
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    # No minute tick at all: only the announcement can decide.
+    connection = await _reconnect_after(
+        emulated, lambda: emulator.reboot(announce="watchdog")
+    )
+    await _wait_reconciled(emulated)
+
+    assert [zid for zid, _p in _set_zone_requests(emulated, connection)] == [
+        SWITCH_ON,
+        DIMMER_ON,
+    ]
+    info = _reconciler(emulated).restart_info
+    assert (info.verdict, info.tier) == (reboot.REBOOTED, reboot.TIER_ANNOUNCED)
+    # The new baseline has no announcement: the next drop is judged anew.
+    assert not _reconciler(emulated)._baseline.announced_restart  # noqa: SLF001
+
+
+async def test_restart_announced_in_an_unreconciled_session_is_kept(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """The session that saw the announcement drops: the next one has R1.
+
+    Without a minute tick in the last session only the announcement,
+    carried into the kept baseline, can decide.
+    """
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    await _first_session(emulated)
+    await _reconnect_after(emulated, emulator.drop)
+    session = _reconciler(emulated)._session  # noqa: SLF001
+    assert session is not None and session.verdict is None
+    connection = await _reconnect_after(
+        emulated, lambda: emulator.reboot(announce="watchdog")
+    )
+    await _wait_reconciled(emulated)
+
+    assert [z for z, _p in _set_zone_requests(emulated, connection)] == list(
+        ON_ZONES
+    )
+    info = _reconciler(emulated).restart_info
+    assert (info.verdict, info.tier) == (reboot.REBOOTED, reboot.TIER_ANNOUNCED)
+
+
+# ---- network drop without reboot ----
+
+
+async def test_drop_without_reboot_the_hubs_off_wins(
+    hass: HomeAssistant,
+    emulated_setup: EmulatedIntegration,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Switched off at the wall during the outage: held, then off; no send."""
+    caplog.set_level(logging.INFO, logger=RECONCILE_LOGGER)
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    await _first_session(emulated)
+    connection = await _outage(emulated, {SWITCH_ON: {"power": False}})
+    await _wait_zones(emulated, {SWITCH_ON: HELD, DIMMER_ON: DONE, ZONE_OFF: DONE})
+    assert emulated.state(SWITCH_ON) == STATE_ON
+
+    await emulator.minute()
+    await emulated.wait_states({SWITCH_ON: STATE_OFF, DIMMER_ON: STATE_ON})
+    await _wait_reconciled(emulated)
+
+    assert _set_zone_requests(emulated, connection) == []
+    assert not emulator.zones[SWITCH_ON].lamp_on
+    assert _records(caplog, RECONCILE_LOGGER, logging.INFO) == [
+        "127.0.0.1: reconnection verdict: not_rebooted (tier R3)"
+    ]
+    assert _records(caplog, RECONCILE_LOGGER) == []
+
+
+async def test_dimmer_off_at_another_level_is_applied_at_once(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """Off at 75 is not the boot default: shown before any verdict."""
+    emulated = emulated_setup
+    await _first_session(emulated)
+    connection = await _outage(emulated, {DIMMER_ON: {"power": False}})
+    await emulated.wait_states({DIMMER_ON: STATE_OFF})
+
+    session = _reconciler(emulated)._session  # noqa: SLF001
+    assert session is not None and session.verdict is None
+    assert session.zones[DIMMER_ON] == DONE
+    assert _set_zone_requests(emulated, connection) == []
+
+
+# ---- the cap ----
+
+
+async def test_unknown_at_the_cap_the_hub_wins(
+    hass: HomeAssistant,
+    emulated_setup: EmulatedIntegration,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Nothing can decide (no minute tick ever): at the cap the report wins."""
+    caplog.set_level(logging.INFO, logger=RECONCILE_LOGGER)
+    emulated = emulated_setup
+    with patch.object(reconcile_module, "VERDICT_CAP", SHORT_CAP):
+        connection = await _outage(emulated, {SWITCH_ON: {"power": False}})
+        await _wait_zones(emulated, {SWITCH_ON: HELD})
+        await emulated.wait_states({SWITCH_ON: STATE_OFF})
+        await _wait_reconciled(emulated)
+
+    assert _set_zone_requests(emulated, connection) == []
+    assert emulated.state(DIMMER_ON) == STATE_ON
+    assert _records(caplog, RECONCILE_LOGGER) == [
+        "127.0.0.1: cannot tell whether the hub restarted (no proof within "
+        f"{SHORT_CAP} s); its report wins, nothing is re-asserted; shown as "
+        f"reported: {emulated.entity_id(SWITCH_ON)}"
+    ]
+    info = _reconciler(emulated).restart_info
+    assert (info.verdict, info.tier) == (reboot.UNKNOWN, None)
+
+
+async def test_late_proof_after_the_cap_sends_nothing_and_warns(
+    hass: HomeAssistant,
+    emulated_setup: EmulatedIntegration,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The first diagnostics after the cap prove the reboot: only a WARNING."""
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    await _first_session(emulated)
+    with patch.object(reconcile_module, "VERDICT_CAP", SHORT_CAP):
+        connection = await _reconnect_after(emulated, emulator.reboot)
+        await emulated.wait_states({SWITCH_ON: STATE_OFF, DIMMER_ON: STATE_OFF})
+        await _wait_reconciled(emulated)
+        await emulator.minute()
+        await emulated.wait_until(
+            lambda: _reconciler(emulated).restart_info.verdict == reboot.REBOOTED,
+            what="late verdict",
+        )
+
+    assert _set_zone_requests(emulated, connection) == []
+    ids = ", ".join(emulated.entity_id(zid) for zid in ON_ZONES)
+    warnings = _records(caplog, RECONCILE_LOGGER)
+    assert len(warnings) == 2
+    assert warnings[0].startswith("127.0.0.1: cannot tell whether the hub restarted")
+    assert warnings[1] == (
+        f"127.0.0.1: the hub had restarted (tier R3, proof after the {SHORT_CAP} s "
+        f"limit); nothing was re-asserted. Shown off at the limit and maybe "
+        f"still on: {ids}"
+    )
+    assert emulator.zones[SWITCH_ON].lamp_on and emulator.zones[DIMMER_ON].lamp_on
+    assert _reconciler(emulated).restart_info.tier == reboot.TIER_FIRST_SYNC
+
+
+# ---- newer information during a hold ----
+
+
+@pytest.mark.parametrize(
+    ("zid", "step_one"),
+    [
+        (SWITCH_ON, {"Power": True}),
+        (DIMMER_ON, {"Power": True, "PowerLevel": LEVEL}),
+    ],
+    ids=["switch", "dimmer"],
+)
+async def test_off_during_a_hold_is_on_then_off(
+    hass: HomeAssistant,
+    emulated_rec: EmulatedIntegration,
+    zid: int,
+    step_one: dict,
+) -> None:
+    """The off goes only after the hub showed the zone on; the lamp ends off."""
+    emulated = emulated_rec
+    emulator = emulated.emulator
+    other = DIMMER_ON if zid == SWITCH_ON else SWITCH_ON
+    await _first_session(emulated)
+    emulator.rf_broadcast_delay = 0.05  # the RF task is busy: reply first
+    sent = _record_sends(emulated)
+    shown_on = _record_power_on(emulated, zid)
+    connection = await _reconnect_after(emulated, emulator.reboot)
+    await _wait_zones(emulated, {SWITCH_ON: HELD, DIMMER_ON: HELD})
+
+    await _call_light(hass, SERVICE_TURN_OFF, emulated.entity_id(zid))
+
+    assert [p for z, p in _set_zone_requests(emulated, connection) if z == zid] == [
+        step_one,
+        {"Power": False},
+    ]
+    off_sent = [
+        t
+        for t, message in sent
+        if message.get("Service") == "SetZoneProperties"
+        and message["ZID"] == zid
+        and message["PropertyList"] == {"Power": False}
+    ]
+    assert len(shown_on) == 1 and len(off_sent) == 1
+    assert off_sent[0] > shown_on[0]
+    lamp = emulator.zones[zid]
+    # The reply comes before the RF task acts (rf_broadcast_delay).
+    await emulator.wait_for(lambda: not lamp.lamp_on, what="lamp off")
+    assert not lamp.power
+    await emulated.wait_states({zid: STATE_OFF})
+
+    # The command ended the hold: the verdict re-asserts only the other.
+    await emulator.minute()
+    await _wait_reconciled(emulated)
+    assert [z for z, _p in _set_zone_requests(emulated, connection)] == [
+        zid,
+        zid,
+        other,
+    ]
+    assert emulated.state(zid) == STATE_OFF and not lamp.lamp_on
+
+
+async def test_off_during_a_reassert_reuses_its_confirmation(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """Off while the zone's re-assert is in flight: no second on."""
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    await _first_session(emulated)
+    emulator.rf_broadcast_delay = 0.1
+    connection = await _reconnect_after(
+        emulated, lambda: emulator.reboot(internet=False)
+    )
+    await _wait_zones(emulated, {SWITCH_ON: REASSERTING})
+
+    await _call_light(hass, SERVICE_TURN_OFF, emulated.entity_id(SWITCH_ON))
+    await _wait_reconciled(emulated)
+    lamp = emulator.zones[SWITCH_ON]
+    await emulator.wait_for(lambda: not lamp.lamp_on, what="lamp off")
+
+    requests = _set_zone_requests(emulated, connection)
+    assert [p for z, p in requests if z == SWITCH_ON] == [
+        {"Power": True},
+        {"Power": False},
+    ]
+    await emulated.wait_states({SWITCH_ON: STATE_OFF})
+    assert _reconciler(emulated).restart_info.reasserted_zones == [
+        emulated.entity_id(zid) for zid in ON_ZONES
+    ]
+
+
+async def test_turn_on_during_a_hold_is_sent_and_ends_it(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """A brightness change on a held dimmer goes as is; no re-assert after."""
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    await _first_session(emulated)
+    connection = await _reconnect_after(emulated, emulator.reboot)
+    await _wait_zones(emulated, {DIMMER_ON: HELD})
+
+    await _call_light(
+        hass, SERVICE_TURN_ON, emulated.entity_id(DIMMER_ON), brightness=255
+    )
+    await emulator.minute()
+    await _wait_reconciled(emulated)
+
+    assert _set_zone_requests(emulated, connection) == [
+        (DIMMER_ON, {"Power": True, "PowerLevel": 100}),
+        (SWITCH_ON, {"Power": True}),
+    ]
+    assert emulator.zones[DIMMER_ON].lamp_level == 100
+
+
+async def test_wall_switch_during_a_hold_wins(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """A Power broadcast ends the hold: shown off, never re-asserted."""
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    await _first_session(emulated)
+    connection = await _reconnect_after(emulated, emulator.reboot)
+    await _wait_zones(emulated, {SWITCH_ON: HELD, DIMMER_ON: HELD})
+
+    await emulator.wall_switch(SWITCH_ON, False)
+    await emulated.wait_states({SWITCH_ON: STATE_OFF})
+    await emulator.minute()
+    await _wait_reconciled(emulated)
+
+    assert [z for z, _p in _set_zone_requests(emulated, connection)] == [DIMMER_ON]
+    assert emulated.state(SWITCH_ON) == STATE_OFF
+    assert _reconciler(emulated).restart_info.reasserted_zones == [
+        emulated.entity_id(DIMMER_ON)
+    ]
+
+
+async def test_wall_switch_cancels_a_queued_reassert(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """While the switch is re-asserted, the queued dimmer is switched off."""
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    await _first_session(emulated)
+    emulator.rf_broadcast_delay = 0.1  # keeps the first re-assert in flight
+    connection = await _reconnect_after(
+        emulated, lambda: emulator.reboot(internet=False)
+    )
+    await _wait_zones(emulated, {SWITCH_ON: REASSERTING, DIMMER_ON: QUEUED})
+
+    await emulator.wall_switch(DIMMER_ON, False)
+    await _wait_reconciled(emulated)
+
+    assert [z for z, _p in _set_zone_requests(emulated, connection)] == [SWITCH_ON]
+    assert emulated.states() == {
+        SWITCH_ON: STATE_ON,
+        DIMMER_ON: STATE_OFF,
+        ZONE_OFF: STATE_OFF,
+    }
+    assert not emulator.zones[DIMMER_ON].lamp_on
+
+
+async def test_all_on_during_a_hold_ends_the_holds(
+    hass: HomeAssistant,
+    emulated_setup: EmulatedIntegration,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Its per-zone broadcasts carry Power: no re-assert afterwards."""
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    await _first_session(emulated)
+    connection = await _reconnect_after(emulated, emulator.reboot)
+    await _wait_zones(emulated, {SWITCH_ON: HELD, DIMMER_ON: HELD})
+
+    await hass.services.async_call(DOMAIN, "all_on", {}, blocking=True)
+    await _wait_zones(emulated, dict.fromkeys(SHOWN, DONE))
+    await emulator.minute()
+    await _wait_reconciled(emulated)
+
+    assert _set_zone_requests(emulated, connection) == []
+    assert len(emulator.requests("TriggerRampAllCommand", connection=connection)) == 1
+    assert emulated.states() == dict.fromkeys(SHOWN, STATE_ON)
+    assert _records(caplog, RECONCILE_LOGGER) == [
+        "127.0.0.1: the hub restarted (tier R3) and forgot the zone states; "
+        "re-asserted: none; failed: none"
+    ]
+
+
+async def test_echo_without_power_does_not_end_a_hold(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """RampRate-only and level-only broadcasts: still held, still re-asserted."""
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    await _first_session(emulated)
+    connection = await _reconnect_after(emulated, emulator.reboot)
+    await _wait_zones(emulated, {SWITCH_ON: HELD, DIMMER_ON: HELD})
+
+    for zid, properties in (
+        (SWITCH_ON, {"RampRate": 20}),
+        (DIMMER_ON, {"RampRate": 20}),
+        (DIMMER_ON, {"PowerLevel": 30}),
+    ):
+        await emulator.broadcast(
+            {
+                "ID": 0,
+                "Service": "ZonePropertiesChanged",
+                "ZID": zid,
+                "PropertyList": properties,
+                "Status": "Success",
+            }
+        )
+    lounge = emulated.entity_id(DIMMER_ON)
+    await emulated.wait_until(
+        lambda: hass.states.get(lounge).attributes.get("brightness") == 76,
+        what="level-only echo applied",
+    )
+    assert _session_zones(emulated) == {
+        SWITCH_ON: HELD,
+        DIMMER_ON: HELD,
+        ZONE_OFF: DONE,
+    }
+
+    await emulator.minute()
+    await _wait_reconciled(emulated)
+    # The remembered level comes from frames with Power true, not from 30.
+    assert _set_zone_requests(emulated, connection) == [
+        (SWITCH_ON, {"Power": True}),
+        (DIMMER_ON, {"Power": True, "PowerLevel": LEVEL}),
+    ]
+
+
+# ---- sessions ----
+
+
+async def test_drop_during_a_hold_keeps_the_baseline(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """The next session is compared with the last trusted one."""
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    baseline = await _first_session(emulated)
+    first_sync = baseline.first_system_time
+    log = StateLog(hass, emulated)
+    dropped = await _reconnect_after(emulated, emulator.reboot)
+    await _wait_zones(emulated, {SWITCH_ON: HELD, DIMMER_ON: HELD})
+
+    connection = await _reconnect_after(emulated, emulator.drop)
+    await _wait_zones(emulated, {SWITCH_ON: HELD, DIMMER_ON: HELD})
+    assert _reconciler(emulated)._baseline is baseline  # noqa: SLF001
+    assert baseline.first_system_time == first_sync
+    await emulator.minute()
+    await _wait_reconciled(emulated)
+
+    assert _set_zone_requests(emulated, dropped) == []
+    assert [z for z, _p in _set_zone_requests(emulated, connection)] == list(
+        ON_ZONES
+    )
+    for zid in ON_ZONES:
+        assert STATE_OFF not in log.states(zid)
+    new = _reconciler(emulated)._baseline  # noqa: SLF001
+    assert new is not baseline
+    assert new.first_system_time == emulator.first_system_time != first_sync
+
+
+async def test_unload_during_a_hold_schedules_nothing(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """hub.cancel() at unload ends the session's tasks and starts none."""
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    await _first_session(emulated)
+    reconciler = _reconciler(emulated)
+    await _reconnect_after(emulated, emulator.reboot)
+    await _wait_zones(emulated, {SWITCH_ON: HELD, DIMMER_ON: HELD})
+    cap = reconciler._cap_task  # noqa: SLF001
+    assert cap is not None and not cap.done()
+
+    entry = emulated.entry
+    created = entry.async_create_background_task
+    with patch.object(
+        entry, "async_create_background_task", wraps=created
+    ) as create:
+        assert await hass.config_entries.async_unload(entry.entry_id)
+        await hass.async_block_till_done()
+
+    create.assert_not_called()
+    await asyncio.sleep(0)
+    assert cap.cancelled()
+    assert reconciler._session is None  # noqa: SLF001
+    assert all(emulated.state(zid) == STATE_UNAVAILABLE for zid in SHOWN)
