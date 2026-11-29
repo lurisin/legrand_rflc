@@ -1,0 +1,1103 @@
+"""A fake Legrand LC7001 hub for the tests.
+
+``LC7001Emulator`` is an asyncio TCP server on 127.0.0.1 (ephemeral port) that
+talks to the real vendored ``hub.py`` over a real socket. Where it matters the
+behaviour follows the LC7001 4.7.x firmware source (Embedded/Sources, GPLv2);
+the comments cite ``File.c:line`` (approximate) for what was read there and
+say "assumption" for what was not confirmed.
+
+The emulator keeps two views of every zone:
+
+* the hub's belief (``power``/``power_level``), which is what JSON replies and
+  broadcasts report and which a reboot resets;
+* the physical lamp (``lamp_on``/``lamp_level``), which changes only when the
+  hub transmits an RF command or someone uses the wall switch.
+
+Every RF decision is recorded in ``rf_log`` so a test can tell whether a lamp
+would really have changed, including commands the firmware drops because the
+hub believes the zone is already in the requested state.
+
+Nothing here depends on Home Assistant.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import copy
+import json
+import os
+import time
+from collections.abc import AsyncIterator, Callable, Mapping
+from dataclasses import dataclass, field
+from typing import Any, Final
+
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+HOST: Final = "127.0.0.1"
+MAC: Final = "001122334455"
+
+SWITCH: Final = "Switch"
+DIMMER: Final = "Dimmer"
+
+# Zones.c InitializeZoneArray(): at boot every zone is off at level 100.
+BOOT_POWER: Final = False
+BOOT_POWER_LEVEL: Final = 100
+# Socket_Task.c ~6400: HandleSetZoneProperties() resets RampRate to 50.
+DEFAULT_RAMP_RATE: Final = 50
+MAX_POWER_LEVEL: Final = 100
+
+# Includes/typedefs.h ~85-92. The firmware sends these with sizeof(), so the
+# NUL terminator goes on the wire too (Socket_Task.c ~2787, ~3028, ~3034).
+GREETING: Final = b"Hello V1 \x00"
+AUTH_OK: Final = b"[OK]\n\r\n\x00"
+AUTH_INVALID: Final = b"[INVALID]\x00"
+SETKEY: Final = b"[SETKEY]\x00"
+SETKEY_PADDING: Final = b"123456789012345678901234\x00"
+
+# Authentication modes of a connection.
+AUTH_NONE: Final = "none"  # auth exempt: {"MAC":...} greeting, no challenge
+AUTH_CHALLENGE: Final = "challenge"  # a key is set: Hello V1 challenge
+AUTH_SETKEY: Final = "setkey"  # no key and not exempt: [SETKEY] mode
+
+_HEX: Final = frozenset(b"0123456789abcdefABCDEF")
+
+
+class EmulatorTimeout(Exception):
+    """A wait on the emulator did not complete (a harness problem, not a bug)."""
+
+
+def _encrypt(key: bytes, data: bytes) -> bytes:
+    encryptor = Cipher(algorithms.AES(key), modes.ECB()).encryptor()
+    return encryptor.update(data) + encryptor.finalize()
+
+
+def _decrypt(key: bytes, data: bytes) -> bytes:
+    decryptor = Cipher(algorithms.AES(key), modes.ECB()).decryptor()
+    return decryptor.update(data) + decryptor.finalize()
+
+
+def _md5(data: bytes) -> bytes:
+    digest = hashes.Hash(hashes.MD5())
+    digest.update(data)
+    return digest.finalize()
+
+
+def _frame(message: Mapping[str, Any]) -> bytes:
+    return json.dumps(message).encode() + b"\x00"
+
+
+@dataclass
+class EmulatedZone:
+    """One zone: the hub's belief and the physical lamp."""
+
+    zid: int
+    name: str
+    device_type: str = DIMMER
+    power: bool = False
+    power_level: int = MAX_POWER_LEVEL
+    ramp_rate: int = DEFAULT_RAMP_RATE
+    lamp_on: bool | None = None
+    lamp_level: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.device_type == SWITCH:
+            # Socket_Task.c ~6520: a switch level is always 100.
+            self.power_level = MAX_POWER_LEVEL
+        if self.lamp_on is None:
+            self.lamp_on = self.power
+        if self.lamp_level is None:
+            self.lamp_level = self.power_level
+
+    def property_list(self) -> dict[str, Any]:
+        """PropertyList of ReportZoneProperties (Socket_Task.c ~6686)."""
+        return {
+            "Name": self.name,
+            "DeviceType": self.device_type,
+            "PowerLevel": self.power_level,
+            "RampRate": self.ramp_rate,
+            "Power": self.power,
+        }
+
+
+@dataclass
+class RFEvent:
+    """What the hub decided for one RF ramp request."""
+
+    zid: int
+    power: bool
+    power_level: int
+    transmitted: bool  # False: dropped, the hub believed it was already so
+    source: str  # "json", "ramp_all" or "wall"
+    connection: int | None = None
+
+
+@dataclass
+class ReceivedFrame:
+    """Data the emulator received from a client."""
+
+    connection: int
+    phase: str  # "pre-auth" (swallowed by the challenge parser) or "json"
+    raw: bytes
+    message: Any  # decoded JSON, or None
+    time: float
+
+
+@dataclass
+class SentFrame:
+    """Data the emulator sent to a client."""
+
+    connection: int
+    raw: bytes
+    message: Any
+    time: float
+
+
+@dataclass
+class ReplyRule:
+    """Hold or drop the replies to matching requests."""
+
+    predicate: Callable[[int, Mapping[str, Any]], bool]
+    action: str  # "hold" or "drop"
+    held: list[tuple[Any, bytes]] = field(default_factory=list)
+    active: bool = True
+
+
+class _Connection:
+    def __init__(
+        self,
+        number: int,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        mode: str,
+    ) -> None:
+        self.number = number
+        self.reader = reader
+        self.writer = writer
+        self.mode = mode
+        self.task: asyncio.Task | None = None
+        self.json_enabled = False  # the firmware accepts JSON requests
+        self.authenticated_at: float | None = None
+        self.greeted_at: float | None = None
+        self.opened_at = asyncio.get_running_loop().time()
+        self.closed_at: float | None = None
+        self.last_send = self.opened_at
+        self.ping_seq = 0
+        self.greeting_released = asyncio.Event()
+        self.closed = asyncio.Event()
+
+    @property
+    def open(self) -> bool:
+        return self.closed_at is None
+
+
+class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
+    """A fake LC7001 hub on 127.0.0.1."""
+
+    def __init__(
+        self,
+        zones: list[EmulatedZone] | None = None,
+        *,
+        mac: str = MAC,
+        key: bytes | None = None,
+        auth: str | None = None,
+        ping_interval: float = 0.02,
+        auth_timeout: float = 1.0,
+        auth_ok_delay: float = 0.0,
+        internet: bool = True,
+        firmware_version: str = "emulator",
+        free_memory: int = 40000,
+    ) -> None:
+        self.mac = mac
+        self.key = key
+        # The firmware chooses the mode per connection (Socket_Task.c ~2780).
+        self.auth = auth or (AUTH_CHALLENGE if key is not None else AUTH_NONE)
+        # Socket_Task.c ~3343, defines.h ~38: a ping goes to a socket that
+        # was sent nothing for MAX_SOCKET_QUIET_TIME (5000 ms) since accept or
+        # since the last delivered frame.
+        self.ping_interval = ping_interval
+        self.pings_enabled = True
+        # Socket_Task.c ~2930-3030, Includes/typedefs.h ~93: [OK] or [INVALID] is
+        # sent when JSA_EVAL_WAIT_SEC (2 s) passed since the last received
+        # character. Here: [INVALID] after auth_timeout without a match, [OK]
+        # auth_ok_delay after the match (the firmware waits 2 s for both).
+        self.auth_timeout = auth_timeout
+        self.auth_ok_delay = auth_ok_delay
+        self.internet = internet
+        self.firmware_version = firmware_version
+        self.free_memory = free_memory
+        self.time_zone = 0
+        self.effective_time_zone = 0
+        self.daylight_saving_time = False
+        self.location_info = "Emulated"
+        self.add_a_light = False
+
+        self.zones: dict[int, EmulatedZone] = {
+            zone.zid: zone for zone in copy.deepcopy(zones or [])
+        }
+
+        # Output controls.
+        self._talking = asyncio.Event()  # cleared while silent
+        self._talking.set()
+        self.hold_greeting = False  # accept TCP but send no greeting yet
+        self.reply_delay = 0.0
+        self.rf_broadcast_delay = 0.0
+        self._rules: list[ReplyRule] = []
+
+        # Records.
+        self.received: list[ReceivedFrame] = []
+        self.sent: list[SentFrame] = []
+        self.rf_log: list[RFEvent] = []
+        self.connections: list[_Connection] = []
+
+        # Boot-time state (reset by reboot()).
+        self.boot_count = 0
+        self._last_sync = 0
+        self._boot()
+
+        self.port = 0
+        self._server: asyncio.Server | None = None
+        self._ticker: asyncio.Task | None = None
+        self._changed = asyncio.Event()
+
+    # ---- lifecycle ----
+
+    def _boot(self) -> None:
+        self.boot_count += 1
+        self.boot_time = time.time()
+        # Event_Task.c ~191/303/486: one sequence for the debug, memory and
+        # diagnostics broadcasts, a static counter that starts again at boot.
+        self.msg_seqno = 0
+        self.malloc_count = 0
+        self.free_count = 0
+        self.free_memory_low_water = self.free_memory
+        self.connection_sequence_num = 0
+        self.debug_count = 0
+        # Event_Task.c ~1047: set once after the first successful time sync.
+        # Assumption: the time sync happens at boot when there is internet.
+        # A boot takes seconds, so each boot's value is later than the last.
+        self._last_sync = max(int(self.boot_time), self._last_sync + 1)
+        self.first_system_time = self._last_sync if self.internet else 0
+
+    async def start(self) -> int:
+        """Start listening; return the port."""
+        self._server = await asyncio.start_server(self._accept, HOST, self.port)
+        self.port = self._server.sockets[0].getsockname()[1]
+        if self._ticker is None:
+            self._ticker = asyncio.create_task(self._tick())
+        return self.port
+
+    async def stop(self) -> None:
+        """Close the listener and every connection; end every task."""
+        if self._ticker is not None:
+            self._ticker.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._ticker
+            self._ticker = None
+        await self._close_listener()
+        await self.drop()
+
+    async def _close_listener(self) -> None:
+        if self._server is not None:
+            self._server.close()
+            server, self._server = self._server, None
+            # Python >= 3.12 waits for the connection handlers too.
+            await self.drop()
+            await server.wait_closed()
+
+    @property
+    def online(self) -> bool:
+        return self._server is not None
+
+    @property
+    def silent(self) -> bool:
+        """True: send nothing at all, as a stalled hub (replies are lost).
+
+        A connection accepted while silent gets its greeting only when the
+        hub talks again.
+        """
+        return not self._talking.is_set()
+
+    @silent.setter
+    def silent(self, value: bool) -> None:
+        if value:
+            self._talking.clear()
+        else:
+            self._talking.set()
+
+    async def go_offline(self) -> None:
+        """Refuse new connections and close the open ones (hub unreachable).
+
+        Accepting and then closing would make the client spin: Connector.loop
+        reconnects without backoff after a session ends.
+        """
+        await self._close_listener()
+
+    async def go_online(self) -> None:
+        """Accept connections again, on the same port."""
+        if self._server is None:
+            await self.start()
+
+    @contextlib.asynccontextmanager
+    async def offline(self) -> AsyncIterator[None]:
+        """Be unreachable inside the block."""
+        await self.go_offline()
+        try:
+            yield
+        finally:
+            await self.go_online()
+
+    async def drop(self, connection: int | None = None) -> None:
+        """Close connections (TCP FIN); the listener stays up."""
+        for conn in self.connections:
+            if conn.open and connection in (None, conn.number):
+                self._close(conn)
+        await asyncio.sleep(0)
+        tasks = [
+            conn.task
+            for conn in self.connections
+            if conn.task is not None
+            and not conn.task.done()
+            and connection in (None, conn.number)
+        ]
+        if tasks:
+            await asyncio.wait(tasks, timeout=1.0)
+
+    def _close(self, conn: _Connection) -> None:
+        if conn.open:
+            conn.closed_at = asyncio.get_running_loop().time()
+            conn.json_enabled = False
+            conn.writer.close()
+            conn.greeting_released.set()  # wake a held greeting to exit
+            conn.closed.set()
+            self._notify()
+
+    async def reboot(
+        self, *, downtime: float = 0.0, internet: bool | None = None
+    ) -> None:
+        """Reboot: connections close and the volatile state is lost.
+
+        The zone table goes back to off/100 (Zones.c InitializeZoneArray), the
+        lamps stay as they physically are, message counters start again and
+        firstSystemTime is 0 until a time sync (assumed at boot when there is
+        internet).
+        """
+        await self.go_offline()
+        if internet is not None:
+            self.internet = internet
+        for zone in self.zones.values():
+            zone.power = BOOT_POWER
+            zone.power_level = BOOT_POWER_LEVEL
+            zone.ramp_rate = DEFAULT_RAMP_RATE
+        self._boot()
+        if downtime:
+            await asyncio.sleep(downtime)
+        await self.go_online()
+
+    def release_greeting(self) -> None:
+        """Send the greeting to connections that were held."""
+        self.hold_greeting = False
+        for conn in self.connections:
+            conn.greeting_released.set()
+
+    # ---- connection handling ----
+
+    async def _accept(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        conn = _Connection(len(self.connections) + 1, reader, writer, self.auth)
+        conn.task = asyncio.current_task()
+        self.connections.append(conn)
+        self.connection_sequence_num += 1
+        self._notify()
+        try:
+            if self.hold_greeting:
+                await conn.greeting_released.wait()
+            while self.silent and conn.open:
+                await self._wait_talking(conn)
+            if conn.open:
+                await self._serve(conn)
+        except (ConnectionError, asyncio.IncompleteReadError):
+            pass
+        finally:
+            self._close(conn)
+
+    async def _serve(self, conn: _Connection) -> None:
+        if conn.mode == AUTH_CHALLENGE:
+            if not await self._challenge(conn):
+                return
+        elif conn.mode == AUTH_SETKEY:
+            # Socket_Task.c ~2787-2800.
+            await self._write(conn, SETKEY + self._mac_json() + SETKEY_PADDING)
+            conn.greeted_at = conn.authenticated_at = self._now()
+            conn.json_enabled = True
+        else:
+            # Socket_Task.c ~2805: the MAC JSON is sent without a NUL, so the
+            # client sees it only with the next frame (the first ping).
+            await self._write(conn, self._mac_json())
+            conn.greeted_at = self._now()
+            conn.json_enabled = True
+        await self._json_loop(conn)
+
+    async def _wait_talking(self, conn: _Connection) -> None:
+        talking = asyncio.ensure_future(self._talking.wait())
+        closed = asyncio.ensure_future(conn.closed.wait())
+        try:
+            await asyncio.wait({talking, closed}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            talking.cancel()
+            closed.cancel()
+
+    def _mac_json(self) -> bytes:
+        return json.dumps({"MAC": self.mac}, separators=(",", ":")).encode()
+
+    async def _challenge(self, conn: _Connection) -> bool:
+        """Socket_Task.c ~2826-3040: challenge, then a sliding hex window.
+
+        Every received character restarts a JSA_EVAL_WAIT_SEC timer; the
+        response is judged when it expires. Characters that are not hex
+        reset the window, so a JSON request sent before the response is
+        swallowed (recorded with phase "pre-auth") and never answered.
+        """
+        assert self.key is not None, "challenge mode needs a key"
+        challenge = os.urandom(16)
+        ascii_challenge = challenge.hex().upper().encode()
+        await self._write(conn, GREETING)
+        await self._write(conn, ascii_challenge[:16])
+        await self._write(conn, ascii_challenge[16:])
+        await self._write(conn, b" " + self.mac.encode())
+        conn.greeted_at = self._now()
+        expected = _encrypt(self.key, challenge).hex().encode()
+        window = b""
+        matched = False
+        while not matched:
+            try:
+                data = await asyncio.wait_for(
+                    conn.reader.read(4096), self.auth_timeout
+                )
+            except TimeoutError:
+                break
+            if not data:
+                return False
+            self._record(conn, "pre-auth", data)
+            for byte in data:
+                if byte in _HEX:
+                    window = (window + bytes([byte]))[-32:]
+                    if len(window) == 32 and window.lower() == expected:
+                        matched = True
+                        break
+                else:
+                    window = b""
+        if matched:
+            # Assumption: what arrives while the hub waits to judge is read
+            # as JSON after [OK].
+            if self.auth_ok_delay:
+                await asyncio.sleep(self.auth_ok_delay)
+            await self._write(conn, AUTH_OK)
+            conn.authenticated_at = self._now()
+            conn.json_enabled = True
+            return True
+        await self._write(conn, AUTH_INVALID)
+        return False
+
+    async def _json_loop(self, conn: _Connection) -> None:
+        while conn.open:
+            raw = await conn.reader.readuntil(b"\x00")
+            try:
+                message = json.loads(raw[:-1])
+            except json.JSONDecodeError:
+                message = None
+            self._record(conn, "json", raw[:-1], message)
+            if isinstance(message, dict):
+                await self._process(conn, message)
+
+    def _record(
+        self, conn: _Connection, phase: str, raw: bytes, message: Any = None
+    ) -> None:
+        self.received.append(
+            ReceivedFrame(conn.number, phase, raw, message, self._now())
+        )
+        self._notify()
+
+    async def _write(self, conn: _Connection, data: bytes) -> bool:
+        if self.silent or not conn.open:
+            return False
+        try:
+            message = json.loads(data[:-1]) if data.endswith(b"\x00") else None
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            message = None
+        conn.writer.write(data)
+        try:
+            await conn.writer.drain()
+        except ConnectionError:
+            self._close(conn)
+            return False
+        conn.last_send = self._now()
+        self.sent.append(SentFrame(conn.number, data, message, conn.last_send))
+        if (
+            conn.authenticated_at is None
+            and conn.mode == AUTH_NONE
+            and data.endswith(b"\x00")
+        ):
+            # The client authenticates when it reads the MAC with this frame.
+            conn.authenticated_at = conn.last_send
+        self._notify()
+        return True
+
+    async def _send_message(self, conn: _Connection, message: Mapping) -> bool:
+        return await self._write(conn, _frame(message))
+
+    async def _tick(self) -> None:
+        while True:
+            await asyncio.sleep(max(self.ping_interval / 2, 0.005))
+            if not self.pings_enabled or self.silent:
+                continue
+            now = self._now()
+            for conn in self.connections:
+                if (
+                    conn.open
+                    and conn.json_enabled
+                    and now - conn.last_send >= self.ping_interval
+                ):
+                    await self.ping(conn.number)
+
+    # ---- request processing ----
+
+    async def _process(self, conn: _Connection, request: dict[str, Any]) -> None:
+        # Socket_Task.c ~5462 ProcessJsonPacket(): ID, then Service, then the
+        # handler's fields, then Status Success unless an error was set.
+        self.malloc_count += 1
+        self.free_count += 1
+        if "ID" not in request:
+            reply: dict[str, Any] = {"ID": 0}
+            self._error(reply, "No 'ID' field.", 1)
+            await self._reply(conn, request, reply)
+            return
+        reply = {"ID": request["ID"]}
+        service = request.get("Service")
+        if not isinstance(service, str):
+            self._error(reply, "No 'Service' field.", 2)
+            await self._reply(conn, request, reply)
+            return
+        reply["Service"] = service
+        after: list[Callable[[], Any]] = []
+        if conn.mode == AUTH_SETKEY and service != "SetSystemProperties":
+            # Socket_Task.c ~5039: only SetSystemProperties/Keys in this mode.
+            self._error(reply, "Only Keys may be set in this mode.", 3)
+        else:
+            handler = getattr(self, f"_handle_{service}", None)
+            if handler is None:
+                self._error(reply, "Unknown 'Service'.", 4)
+            else:
+                result = handler(conn, request, reply)
+                if result:
+                    after.extend(result)
+        reply.setdefault("Status", "Success")
+        await self._reply(conn, request, reply)
+        for action in after:
+            await action()
+
+    @staticmethod
+    def _error(reply: dict[str, Any], text: str, code: int) -> None:
+        reply["Status"] = "Error"
+        reply["ErrorText"] = text
+        reply["ErrorCode"] = code
+
+    async def _reply(
+        self, conn: _Connection, request: Mapping, reply: Mapping
+    ) -> None:
+        for rule in self._rules:
+            if rule.active and rule.predicate(conn.number, request):
+                if rule.action == "hold":
+                    rule.held.append((conn, _frame(reply)))
+                return
+        if self.reply_delay:
+            await asyncio.sleep(self.reply_delay)
+        await self._send_message(conn, reply)
+
+    def _handle_ListZones(self, conn, request, reply):  # noqa: N802
+        reply["ZoneList"] = [{"ZID": zid} for zid in sorted(self.zones)]
+
+    def _zone_or_error(self, request, reply) -> EmulatedZone | None:
+        zid = request.get("ZID")
+        if not isinstance(zid, int) or isinstance(zid, bool):
+            self._error(reply, "Zone ID must be an integer", 5)
+            return None
+        zone = self.zones.get(zid)
+        if zone is None:
+            self._error(reply, f"Zone ID {zid} doesn't exist.", 6)
+        return zone
+
+    def _handle_ReportZoneProperties(self, conn, request, reply):  # noqa: N802
+        zone = self._zone_or_error(request, reply)
+        if zone is not None:
+            reply["ZID"] = zone.zid
+            reply["PropertyList"] = zone.property_list()
+
+    def _handle_SetZoneProperties(self, conn, request, reply):  # noqa: N802
+        """Socket_Task.c ~6291-6470 and RFM100_Tasks.c ~2669-2790.
+
+        The reply carries only ID, Service and Status (no ZID). A change in
+        Power/PowerLevel is reported later by a ZonePropertiesChanged
+        broadcast from the RF task, and only if the hub transmits.
+        """
+        zone = self._zone_or_error(request, reply)
+        if zone is None:
+            return None
+        properties = request.get("PropertyList")
+        if not isinstance(properties, dict):
+            self._error(reply, "Invalid 'PropertyList'.", 7)
+            return None
+        target_power = zone.power
+        target_level = zone.power_level
+        transmit = False
+        broadcast = False
+        for name, value in properties.items():
+            if name == "Power":
+                if not isinstance(value, bool):
+                    self._error(reply, "PropertyList, Power must be boolean.", 8)
+                    return None
+                target_power = value
+                transmit = True
+            elif name == "PowerLevel":
+                if (
+                    not isinstance(value, int)
+                    or isinstance(value, bool)
+                    or not 1 <= value <= MAX_POWER_LEVEL
+                ):
+                    self._error(reply, "PropertyList, Power Lvl must be 1 - 100.", 9)
+                    return None
+                if zone.device_type == SWITCH:
+                    target_level = MAX_POWER_LEVEL
+                    broadcast = True
+                else:
+                    target_level = value
+                    transmit = True
+            elif name == "RampRate":
+                if not isinstance(value, int) or not 0 <= value <= 100:
+                    self._error(reply, "PropertyList, Ramp Rate must be 0 - 100.", 10)
+                    return None
+                broadcast = True
+            elif name == "Name":
+                if not isinstance(value, str):
+                    self._error(reply, "PropertyList, Name must be string.", 11)
+                    return None
+                broadcast = True
+            else:
+                self._error(reply, "Invalid Property' in List.", 12)
+                return None
+        zone.ramp_rate = properties.get("RampRate", DEFAULT_RAMP_RATE)
+        if "Name" in properties:
+            zone.name = properties["Name"]
+        after = []
+        if broadcast:
+            echo = copy.deepcopy(request)
+            echo_properties = echo["PropertyList"]
+            if not transmit and zone.device_type == SWITCH:
+                echo_properties["PowerLevel"] = MAX_POWER_LEVEL
+            else:
+                echo_properties.pop("PowerLevel", None)
+            echo_properties.pop("Power", None)
+            echo.update({"ID": 0, "Status": "Success", "Service": "ZonePropertiesChanged"})
+
+            async def send_echo() -> None:
+                await self.broadcast(echo)
+
+            after.append(send_echo)
+        if transmit:
+
+            async def ramp() -> None:
+                if self.rf_broadcast_delay:
+                    await asyncio.sleep(self.rf_broadcast_delay)
+                await self._ramp(zone, target_power, target_level, "json", conn.number)
+
+            after.append(ramp)
+        return after
+
+    async def _ramp(
+        self,
+        zone: EmulatedZone,
+        power: bool,
+        level: int,
+        source: str,
+        connection: int | None = None,
+    ) -> None:
+        """RFM100_Tasks.c ~2669 HandleTransmitTaskMessage()."""
+        transmit = True
+        level_broadcast = False
+        if zone.power == power:
+            if power:
+                # "next=ON powerLevel matches targetPowerLevel": no RF.
+                transmit = zone.power_level != level
+            else:
+                # "No need to send a ramp command" when off and staying off,
+                # but a new level is still stored and broadcast.
+                transmit = False
+                level_broadcast = zone.power_level != level
+        self.rf_log.append(RFEvent(zone.zid, power, level, transmit, source, connection))
+        if transmit:
+            zone.lamp_on = power
+            zone.lamp_level = level
+        if transmit or level_broadcast:
+            zone.power = power
+            zone.power_level = level
+            await self.broadcast_zone_changed(zone.zid)
+        self._notify()
+
+    def _handle_ReportSystemProperties(self, conn, request, reply):  # noqa: N802
+        reply["PropertyList"] = self.system_properties()
+
+    def _handle_SetSystemProperties(self, conn, request, reply):  # noqa: N802
+        properties = request.get("PropertyList")
+        if not isinstance(properties, dict):
+            self._error(reply, "Invalid 'PropertyList'.", 7)
+            return
+        if "Keys" in properties:
+            # Assumption (JSA_HandleKeysProperty not read): Keys is the hex of
+            # AES(old, old) + AES(old, new); the new key applies to later
+            # connections.
+            keys = bytes.fromhex(properties["Keys"])
+            old = self.key or _md5(b"")
+            if _decrypt(old, keys[:16]) != old:
+                self._error(reply, "Keys invalid.", 13)
+                return
+            self.key = _decrypt(old, keys[16:32])
+            self.auth = AUTH_CHALLENGE
+        if "AddALight" in properties:
+            self.add_a_light = bool(properties["AddALight"])
+
+    def _handle_TriggerRampAllCommand(self, conn, request, reply):  # noqa: N802
+        """HandleTargetValueAll(): one multicast for every zone."""
+        level = request.get("PowerLevel")
+        if not isinstance(level, int) or not 0 <= level <= MAX_POWER_LEVEL:
+            self._error(reply, "PowerLevel must be 0 - 100.", 14)
+            return None
+
+        async def ramp_all() -> None:
+            for zone in self.zones.values():
+                if zone.device_type == SWITCH:
+                    power = level > 49
+                    new_level = MAX_POWER_LEVEL
+                else:
+                    power = level > 0
+                    new_level = level if level == MAX_POWER_LEVEL else zone.power_level
+                self.rf_log.append(
+                    RFEvent(zone.zid, power, new_level, True, "ramp_all", conn.number)
+                )
+                zone.power = zone.lamp_on = power
+                zone.power_level = zone.lamp_level = new_level
+                await self.broadcast_zone_changed(zone.zid)
+
+        return [ramp_all]
+
+    def system_properties(self) -> dict[str, Any]:
+        """PropertyList of ReportSystemProperties (Socket_Task.c ~8182)."""
+        return {
+            "AddALight": self.add_a_light,
+            "TimeZone": self.time_zone,
+            "EffectiveTimeZone": self.effective_time_zone,
+            "DaylightSavingTime": self.daylight_saving_time,
+            "LocationInfo": self.location_info,
+            "Configured": True,
+            "CurrentTime": self.current_time(),
+        }
+
+    # ---- reply controls ----
+
+    def hold_replies(
+        self, predicate: Callable[[int, Mapping[str, Any]], bool] | None = None
+    ) -> ReplyRule:
+        """Hold the replies to matching requests until release_replies()."""
+        rule = ReplyRule(predicate or (lambda _c, _r: True), "hold")
+        self._rules.append(rule)
+        return rule
+
+    def drop_replies(
+        self, predicate: Callable[[int, Mapping[str, Any]], bool] | None = None
+    ) -> ReplyRule:
+        """Never answer matching requests (they are still processed)."""
+        rule = ReplyRule(predicate or (lambda _c, _r: True), "drop")
+        self._rules.append(rule)
+        return rule
+
+    async def release_replies(self, rule: ReplyRule) -> None:
+        """Stop the rule and send what it held to connections still open."""
+        rule.active = False
+        held, rule.held = rule.held, []
+        for conn, data in held:
+            await self._write(conn, data)
+
+    # ---- zone and broadcast controls ----
+
+    def set_zone(
+        self,
+        zid: int,
+        *,
+        power: bool | None = None,
+        power_level: int | None = None,
+        lamp: bool = True,
+    ) -> None:
+        """Change a zone with no broadcast (e.g. while no client is connected)."""
+        zone = self.zones[zid]
+        if power is not None:
+            zone.power = power
+            if lamp:
+                zone.lamp_on = power
+        if power_level is not None and zone.device_type == DIMMER:
+            zone.power_level = power_level
+            if lamp:
+                zone.lamp_level = power_level
+
+    async def wall_switch(
+        self, zid: int, power: bool, power_level: int | None = None
+    ) -> None:
+        """Someone used the wall switch: lamp, hub table and a broadcast."""
+        zone = self.zones[zid]
+        level = zone.power_level if power_level is None else power_level
+        self.rf_log.append(RFEvent(zid, power, level, True, "wall"))
+        self.set_zone(zid, power=power, power_level=level)
+        await self.broadcast_zone_changed(zid)
+
+    async def broadcast(self, message: Mapping[str, Any]) -> None:
+        """Send a frame to every connection that is in JSON mode."""
+        for conn in self.connections:
+            if conn.open and conn.json_enabled:
+                await self._send_message(conn, message)
+
+    async def broadcast_zone_changed(self, zid: int) -> None:
+        """RFM100_Tasks.c ~2773: ZID, PropertyList Power and PowerLevel."""
+        zone = self.zones[zid]
+        await self.broadcast(
+            {
+                "ZID": zid,
+                "PropertyList": {"PowerLevel": zone.power_level, "Power": zone.power},
+                "ID": 0,
+                "Service": "ZonePropertiesChanged",
+                "Status": "Success",
+            }
+        )
+
+    async def broadcast_zone_added(self, zid: int) -> None:
+        await self.broadcast(
+            {"ID": 0, "Service": "ZoneAdded", "ZID": zid, "Status": "Success"}
+        )
+
+    def memory_message(self, **overrides: Any) -> dict[str, Any]:
+        """Event_Task.c ~265 broadcastMemoryUse()."""
+        self.msg_seqno += 1
+        message: dict[str, Any] = {
+            "ID": 0,
+            "Service": "BroadcastMemory",
+            "FreeMemory:": self.free_memory,
+            "FreeMemLowWater:": self.free_memory_low_water,
+            "Malloc_Count:": self.malloc_count,
+            "Free_Count:": self.free_count,
+            "JsonConnections:": sum(
+                1 for conn in self.connections if conn.open and conn.json_enabled
+            ),
+            "StaticRamUsage:": 100000,
+            "PeakRamUsage:": 200000,
+            "CurrentTime": self.current_time(),
+            "uSec": 0,
+            "Seqno": self.msg_seqno,
+            "Status": "Success",
+        }
+        message.update(overrides)
+        return message
+
+    def diagnostics_message(self, **overrides: Any) -> dict[str, Any]:
+        """Event_Task.c ~314-489 broadcastDiagnostics().
+
+        It takes the next Seqno too (~486), so a minute tick advances the
+        shared sequence by two.
+        """
+        self.msg_seqno += 1
+        message: dict[str, Any] = {
+            "ID": 0,
+            "Service": "BroadcastDiagnostics",
+            "FirmwareVersion": self.firmware_version,
+            "firstSystemTime": self.first_system_time,
+            "MACAddress": ":".join(
+                self.mac[i : i + 2] for i in range(6, 12, 2)
+            ),
+            "MCUID": "00000000 00000000 00000000 00000000",
+            "connectionSequenceNum": self.connection_sequence_num,
+            "FirstTimeRecorded": "Undefined",
+            "AuthExempt": "Yes" if self.auth == AUTH_NONE else "No",
+            "task_heartbeat_bitmask:": 0,
+            "CurrentTime": self.current_time(),
+            "uSec": 0,
+            "Seqno": self.msg_seqno,
+            "Status": "Success",
+        }
+        message.update(overrides)
+        return message
+
+    def debug_message(
+        self, number: int, service: str | None, data: str
+    ) -> dict[str, Any]:
+        """Event_Task.c ~146 broadcastDebug(): no Service and no Status."""
+        context = f"{self.debug_count:06d}Debug"
+        if service:
+            context += f" {service}"
+        self.debug_count += 1
+        self.msg_seqno += 1
+        return {
+            "ID": 0,
+            "Context": context,
+            "DebugStr": data or "null-string",
+            "CurrentTime": self.current_time(),
+            "uSec": 0,
+            "Seqno": self.msg_seqno,
+            "Number": number,
+        }
+
+    async def broadcast_memory(self, **overrides: Any) -> dict[str, Any]:
+        message = self.memory_message(**overrides)
+        await self.broadcast(message)
+        return message
+
+    async def broadcast_diagnostics(self, **overrides: Any) -> dict[str, Any]:
+        message = self.diagnostics_message(**overrides)
+        await self.broadcast(message)
+        return message
+
+    async def broadcast_debug(
+        self,
+        number: int = 0,
+        service: str | None = "Watchdog:",
+        data: str = "Task has stalled - REBOOT",
+    ) -> dict[str, Any]:
+        """Default: what RFM100_Tasks.c ~1594-1720 sends before a reset."""
+        message = self.debug_message(number, service, data)
+        await self.broadcast(message)
+        return message
+
+    async def minute(self) -> None:
+        """Event_Task.c ~642: the minute handler's two broadcasts."""
+        await self.broadcast_memory()
+        await self.broadcast_diagnostics()
+
+    async def ping(self, connection: int | None = None) -> None:
+        """Socket_Task.c ~3343: PingSeq counts per connection."""
+        for conn in self.connections:
+            if conn.open and conn.json_enabled and connection in (None, conn.number):
+                conn.ping_seq += 1
+                await self._send_message(
+                    conn,
+                    {
+                        "ID": 0,
+                        "Service": "ping",
+                        "CurrentTime": self.current_time(),
+                        "PingSeq": conn.ping_seq,
+                        "Status": "Success",
+                    },
+                )
+
+    def current_time(self) -> int:
+        """CurrentTime: seconds, shifted by the effective GMT offset.
+
+        Event_Task.c ~297 sends mqxTime.SECONDS - effectiveGmtOffsetSeconds.
+        Assumption: the hub's clock is UTC plus the offset.
+        """
+        return int(time.time())
+
+    # ---- queries and waits ----
+
+    @staticmethod
+    def _now() -> float:
+        return asyncio.get_running_loop().time()
+
+    def _notify(self) -> None:
+        self._changed.set()
+
+    @property
+    def current(self) -> _Connection | None:
+        """The most recent open connection."""
+        for conn in reversed(self.connections):
+            if conn.open:
+                return conn
+        return None
+
+    def requests(
+        self,
+        service: str | None = None,
+        *,
+        connection: int | None = None,
+        zid: int | None = None,
+    ) -> list[ReceivedFrame]:
+        """JSON requests received, filtered."""
+        return [
+            frame
+            for frame in self.received
+            if frame.phase == "json"
+            and isinstance(frame.message, dict)
+            and (service is None or frame.message.get("Service") == service)
+            and (connection is None or frame.connection == connection)
+            and (zid is None or frame.message.get("ZID") == zid)
+        ]
+
+    def rf(self, zid: int | None = None, **match: Any) -> list[RFEvent]:
+        return [
+            event
+            for event in self.rf_log
+            if (zid is None or event.zid == zid)
+            and all(getattr(event, k) == v for k, v in match.items())
+        ]
+
+    async def wait_for(
+        self, predicate: Callable[[], Any], timeout: float = 2.0, what: str = ""
+    ) -> Any:
+        """Wait until predicate() is truthy; return its value."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while True:
+            value = predicate()
+            if value:
+                return value
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise EmulatorTimeout(what or repr(predicate))
+            self._changed.clear()
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._changed.wait(), min(remaining, 0.01))
+
+    async def wait_request(
+        self,
+        service: str,
+        *,
+        connection: int | None = None,
+        zid: int | None = None,
+        count: int = 1,
+        timeout: float = 2.0,
+    ) -> ReceivedFrame:
+        frames = await self.wait_for(
+            lambda: (
+                found
+                if len(found := self.requests(service, connection=connection, zid=zid))
+                >= count
+                else None
+            ),
+            timeout,
+            f"{count} x {service} (connection {connection}, zid {zid})",
+        )
+        return frames[count - 1]
+
+    async def wait_connection(self, number: int, timeout: float = 2.0) -> _Connection:
+        return await self.wait_for(
+            lambda: len(self.connections) >= number and self.connections[number - 1],
+            timeout,
+            f"connection {number}",
+        )
+
+    async def wait_authenticated(
+        self, number: int, timeout: float = 2.0
+    ) -> _Connection:
+        conn = await self.wait_connection(number, timeout)
+        await self.wait_for(
+            lambda: conn.authenticated_at is not None,
+            timeout,
+            f"connection {number} authenticated",
+        )
+        return conn
