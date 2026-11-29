@@ -23,10 +23,10 @@ REFRESH_RETRY: Final = 10.0
 
 # Seconds after a re-authentication within which the Reconciler must tell
 # whether the hub restarted; after that the hub's report wins ("unknown").
-# With a working time sync the first BroadcastDiagnostics comes 61-120 s
-# after the hub's timer task starts, plus the failed sync tries of an
-# unsynced tick (Sources/Event_Task.c:572-587, 642-643, 2562-2565; part 1,
-# W3), so 75 s is too short.
+# With a working time sync the boot's clock is already synced, so the first
+# proof is the first BroadcastDiagnostics: 61-120 s after the hub's timer
+# task starts, more when a tick first tries to sync (Sources/Event_Task.c:
+# 572-587, 642-643, 2562-2565). The cap must stay well above two minutes.
 VERDICT_CAP: Final = 210.0
 
 # Seconds to wait for the hub to show a zone on (Power true) after a
