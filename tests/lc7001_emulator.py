@@ -48,6 +48,13 @@ BOOT_POWER_LEVEL: Final = 100
 DEFAULT_RAMP_RATE: Final = 50
 MAX_POWER_LEVEL: Final = 100
 
+# Includes/defines.h:159-161: every boot seeds the MQX clock to this value
+# (Sources/Event_Task.c:2591-2593, Event_Timer_Task()).
+DEFAULT_SYSTEM_TIME: Final = 1429810320
+# Includes/typedefs.h:82 JSA_VALID_TIME_MIN: the firmware's own threshold for
+# a clock that was set; a seeded clock stays below it.
+VALID_TIME_MIN: Final = 1575158400
+
 # Includes/typedefs.h ~85-92. The firmware sends these with sizeof(), so the
 # NUL terminator goes on the wire too (Socket_Task.c ~2787, ~3028, ~3034).
 GREETING: Final = b"Hello V1 \x00"
@@ -208,6 +215,7 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
         internet: bool = True,
         firmware_version: str = "emulator",
         free_memory: int = 40000,
+        effective_time_zone: int = 0,
     ) -> None:
         self.mac = mac
         self.key = key
@@ -224,11 +232,15 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
         # auth_ok_delay after the match (the firmware waits 2 s for both).
         self.auth_timeout = auth_timeout
         self.auth_ok_delay = auth_ok_delay
+        # True: a time server answers (SNTP or NIST). Change it at any time;
+        # sync() or the next minute() then sets the clock.
         self.internet = internet
         self.firmware_version = firmware_version
         self.free_memory = free_memory
-        self.time_zone = 0
-        self.effective_time_zone = 0
+        # Seconds east of UTC, DST included (EffectiveTimeZone, Socket_Task.c
+        # :8313). Kept in flash, so a reboot keeps it.
+        self.time_zone = effective_time_zone
+        self.effective_time_zone = effective_time_zone
         self.daylight_saving_time = False
         self.location_info = "Emulated"
         self.add_a_light = False
@@ -251,9 +263,13 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
         self.rf_log: list[RFEvent] = []
         self.connections: list[_Connection] = []
 
+        # The hub's clocks are the host's clocks plus clock_offset, which
+        # advance() moves so that a test need not sleep. Home Assistant's
+        # clock is not moved.
+        self.clock_offset = 0.0
         # Boot-time state (reset by reboot()).
         self.boot_count = 0
-        self._last_sync = 0
+        self._last_first_system_time = 0
         self._boot()
 
         self.port = 0
@@ -265,7 +281,13 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
 
     def _boot(self) -> None:
         self.boot_count += 1
-        self.boot_time = time.time()
+        self._boot_mono = self._mono()
+        self.boot_time = self.utc()
+        # Event_Task.c:2591-2593: the clock starts at DEFAULT_SYSTEM_TIME.
+        self._set_mqx(DEFAULT_SYSTEM_TIME)
+        self.synced = False  # systemTimeValid
+        # Includes/globals.h:373-374, RAM only: 0 until the first sync.
+        self.first_system_time = 0
         # Event_Task.c ~191/303/486: one sequence for the debug, memory and
         # diagnostics broadcasts, a static counter that starts again at boot.
         self.msg_seqno = 0
@@ -274,11 +296,10 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
         self.free_memory_low_water = self.free_memory
         self.connection_sequence_num = 0
         self.debug_count = 0
-        # Event_Task.c ~1047: set once after the first successful time sync.
-        # Assumption: the time sync happens at boot when there is internet.
-        # A boot takes seconds, so each boot's value is later than the last.
-        self._last_sync = max(int(self.boot_time), self._last_sync + 1)
-        self.first_system_time = self._last_sync if self.internet else 0
+        # Event_Task.c:2604-2617: the timer task syncs right after seeding,
+        # about 1 s after boot and before a client can authenticate. The
+        # emulator does it at once (it accepts no connection before).
+        self.sync()
 
     async def start(self) -> int:
         """Start listening; return the port."""
@@ -379,21 +400,76 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
         """Reboot: connections close and the volatile state is lost.
 
         The zone table goes back to off/100 (Zones.c InitializeZoneArray), the
-        lamps stay as they physically are, message counters start again and
-        firstSystemTime is 0 until a time sync (assumed at boot when there is
-        internet).
+        lamps stay as they physically are, message counters start again, the
+        clock is seeded again and firstSystemTime is 0 until a time sync
+        (at boot when there is internet). The boot happens when the hub comes
+        back, after downtime: the timer task starts with the JSON listener
+        (Socket_Task.c:2302-2308), so uptime counts from then.
         """
         await self.go_offline()
         if internet is not None:
             self.internet = internet
+        if downtime:
+            await asyncio.sleep(downtime)
         for zone in self.zones.values():
             zone.power = BOOT_POWER
             zone.power_level = BOOT_POWER_LEVEL
             zone.ramp_rate = DEFAULT_RAMP_RATE
         self._boot()
-        if downtime:
-            await asyncio.sleep(downtime)
         await self.go_online()
+
+    # ---- clock ----
+
+    def utc(self) -> float:
+        """UTC as a time server would give it to the hub."""
+        return time.time() + self.clock_offset
+
+    def _mono(self) -> float:
+        return time.monotonic() + self.clock_offset
+
+    def advance(self, seconds: float) -> None:
+        """Let seconds pass for the hub at once (uptime and its clock).
+
+        Only the hub's clocks move: Home Assistant's clock does not.
+        """
+        self.clock_offset += seconds
+
+    def uptime(self) -> float:
+        """Seconds since this boot."""
+        return self._mono() - self._boot_mono
+
+    def _set_mqx(self, seconds: float) -> None:
+        self._mqx_set_to = seconds
+        self._mqx_set_at = self._mono()
+
+    def mqx_seconds(self) -> int:
+        """The MQX clock: seeded at boot, then UTC + EffectiveTimeZone."""
+        return int(self._mqx_set_to + self._mono() - self._mqx_set_at)
+
+    def sync(self) -> bool:
+        """One time sync attempt, getLocalTime() (Event_Task.c:975-1054).
+
+        Without internet nothing changes. Otherwise the clock is set to UTC
+        plus EffectiveTimeZone (SNTP Event_Task.c:999, NIST :914) and, at the
+        first sync of this boot only, firstSystemTime to UTC seconds
+        (:1047-1051, its single writer). minute() calls this while the hub
+        is unsynced (:572-587).
+        """
+        if not self.internet:
+            return False
+        now = self.utc()
+        if self.first_system_time == 0 and int(now) <= self._last_first_system_time:
+            # Emulator device, not firmware: a real boot takes seconds, so
+            # each boot's first sync falls in a later second than the last
+            # boot's. Let the hub's clock reach that second.
+            self.advance(self._last_first_system_time + 1 - now)
+            now = self.utc()
+        self._set_mqx(now + self.effective_time_zone)
+        self.synced = True
+        if self.first_system_time == 0:
+            self.first_system_time = self.mqx_seconds() - self.effective_time_zone
+            self._last_first_system_time = self.first_system_time
+        return True
 
     def release_greeting(self) -> None:
         """Send the greeting to connections that were held."""
@@ -976,6 +1052,9 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
 
     async def minute(self) -> None:
         """Event_Task.c ~642: the minute handler's two broadcasts."""
+        if not self.synced:
+            # Event_Task.c:572-587: every tick retries until a sync works.
+            self.sync()
         await self.broadcast_memory()
         await self.broadcast_diagnostics()
 
@@ -996,12 +1075,15 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
                 )
 
     def current_time(self) -> int:
-        """CurrentTime: seconds, shifted by the effective GMT offset.
+        """CurrentTime of every frame: the MQX clock minus the offset.
 
-        Event_Task.c ~297 sends mqxTime.SECONDS - effectiveGmtOffsetSeconds.
-        Assumption: the hub's clock is UTC plus the offset.
+        mqxTime.SECONDS - effectiveGmtOffsetSeconds in pings and
+        ReportSystemProperties (Socket_Task.c:3355, 8336) and in debug,
+        memory and diagnostics frames (Event_Task.c:188, 301, 484).
+        Unsynced: DEFAULT_SYSTEM_TIME + uptime - EffectiveTimeZone; after a
+        sync: UTC.
         """
-        return int(time.time())
+        return self.mqx_seconds() - self.effective_time_zone
 
     # ---- queries and waits ----
 

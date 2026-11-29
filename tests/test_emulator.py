@@ -8,7 +8,11 @@ harness is broken, not the integration.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
+import time
+from collections.abc import Callable
+from typing import Any
 
 import pytest
 from homeassistant.components.light import ATTR_BRIGHTNESS
@@ -33,7 +37,10 @@ from .lc7001_emulator import (
     AUTH_CHALLENGE,
     AUTH_INVALID,
     AUTH_OK,
+    DEFAULT_SYSTEM_TIME,
     GREETING,
+    HOST,
+    VALID_TIME_MIN,
     LC7001Emulator,
 )
 
@@ -44,6 +51,106 @@ async def _call_light(
     await hass.services.async_call(
         "light", service, {ATTR_ENTITY_ID: entity_id, **data}, blocking=True
     )
+
+
+class RawClient:
+    """A bare JSON client of the emulator (no password), reading the wire.
+
+    Every frame read is kept in order in ``frames``; pings are left out of
+    ``messages()``.
+    """
+
+    def __init__(self, emulator: LC7001Emulator) -> None:
+        self.emulator = emulator
+        self.frames: list[dict[str, Any]] = []
+        self._next_id = 100
+        self._reader: asyncio.StreamReader | None = None
+        self._writer: asyncio.StreamWriter | None = None
+        self._task: asyncio.Task | None = None
+        self._changed = asyncio.Event()
+
+    async def __aenter__(self) -> RawClient:
+        self._reader, self._writer = await asyncio.open_connection(
+            HOST, self.emulator.port
+        )
+        self._task = asyncio.create_task(self._read())
+        # The MAC greeting arrives with the first ping: the hub then sends
+        # this client broadcasts.
+        await self.wait(lambda: self.frames, "first frame")
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        assert self._task is not None and self._writer is not None
+        self._task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await self._task
+        self._writer.close()
+        with contextlib.suppress(ConnectionError):
+            await self._writer.wait_closed()
+
+    async def _read(self) -> None:
+        assert self._reader is not None
+        with contextlib.suppress(asyncio.IncompleteReadError, ConnectionError):
+            while True:
+                raw = (await self._reader.readuntil(b"\x00"))[:-1]
+                if raw.startswith(b'{"MAC":'):  # sent with no NUL of its own
+                    raw = raw[raw.index(b"}") + 1 :]
+                self.frames.append(json.loads(raw))
+                self._changed.set()
+
+    async def wait(
+        self, predicate: Callable[[], Any], what: str = "", timeout: float = 2.0
+    ) -> Any:
+        async with asyncio.timeout(timeout):
+            while not (value := predicate()):
+                self._changed.clear()
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self._changed.wait(), 0.05)
+            return value
+
+    def messages(self, service: str | None = None) -> list[dict[str, Any]]:
+        """Frames read, without pings; only those of service if given."""
+        return [
+            frame
+            for frame in self.frames
+            if frame.get("Service") != "ping"
+            and (service is None or frame.get("Service") == service)
+        ]
+
+    async def send(self, message: dict[str, Any]) -> int:
+        """Send a request with the next ID; return the ID."""
+        assert self._writer is not None
+        self._next_id += 1
+        self._writer.write(
+            json.dumps({"ID": self._next_id, **message}).encode() + b"\x00"
+        )
+        await self._writer.drain()
+        return self._next_id
+
+    async def request(self, message: dict[str, Any]) -> dict[str, Any]:
+        """Send a request and return the hub's reply to it."""
+        request_id = await self.send(message)
+        return await self.wait(
+            lambda: next((f for f in self.frames if f.get("ID") == request_id), None),
+            f"reply to {message}",
+        )
+
+    async def next_ping(self) -> dict[str, Any]:
+        """The first ping read from now on."""
+        count = len(self.frames)
+        return await self.wait(
+            lambda: next(
+                (f for f in self.frames[count:] if f.get("Service") == "ping"), None
+            ),
+            "ping",
+        )
+
+
+async def _current_times(client: RawClient) -> list[int]:
+    """CurrentTime of a ReportSystemProperties reply and of a ping."""
+    reply = await client.request({"Service": "ReportSystemProperties"})
+    ping = await client.next_ping()
+    return [reply["PropertyList"]["CurrentTime"], ping["CurrentTime"]]
 
 
 # ---- Setup ----
@@ -306,7 +413,7 @@ async def test_reboot_resets_hub_table_not_lamps(
 async def test_reboot_without_internet_keeps_first_system_time_zero(
     lc7001: LC7001Emulator,
 ) -> None:
-    """firstSystemTime stays 0 until a time sync (assumption, see notes)."""
+    """firstSystemTime stays 0 until a time sync (Event_Task.c:1047-1051)."""
     assert lc7001.diagnostics_message()["firstSystemTime"] == 0
     await lc7001.reboot(internet=True)
     assert lc7001.diagnostics_message()["firstSystemTime"] > 0
@@ -353,3 +460,118 @@ async def test_frames_are_null_terminated_json(lc7001: LC7001Emulator) -> None:
     finally:
         writer.close()
         await writer.wait_closed()
+
+
+# ---- Clock, time sync and firstSystemTime ----
+
+# West of UTC: a sign error in the clock model shows as 3 hours.
+TZ = -3 * 3600
+
+
+@pytest.mark.parametrize(
+    "emulator_options", [{"internet": False, "effective_time_zone": TZ}]
+)
+async def test_clock_is_seeded_at_every_boot(lc7001: LC7001Emulator) -> None:
+    """Unsynced: CurrentTime = 1429810320 + uptime - EffectiveTimeZone."""
+    base = DEFAULT_SYSTEM_TIME - TZ
+    async with RawClient(lc7001) as client:
+        reply = await client.request({"Service": "ReportSystemProperties"})
+        assert reply["PropertyList"]["EffectiveTimeZone"] == TZ
+        lc7001.advance(1000)
+        times = await _current_times(client)
+    uptime = int(lc7001.uptime())
+    assert uptime >= 1000
+    assert all(base + 1000 <= value <= base + uptime for value in times), times
+    assert all(value < VALID_TIME_MIN for value in times)
+
+    # The boot is when the hub comes back; EffectiveTimeZone is in flash.
+    await lc7001.reboot(downtime=0.2)
+    assert lc7001.uptime() < 0.2
+    async with RawClient(lc7001) as client:
+        reply = await client.request({"Service": "ReportSystemProperties"})
+        assert reply["PropertyList"]["EffectiveTimeZone"] == TZ
+        times = await _current_times(client)
+    assert all(base <= value <= base + 2 for value in times), times
+
+
+@pytest.mark.parametrize("emulator_options", [{"effective_time_zone": TZ}])
+async def test_boot_sync_with_internet_gives_utc(lc7001: LC7001Emulator) -> None:
+    """With internet the boot sync sets the clock: every CurrentTime is UTC."""
+    async with RawClient(lc7001) as client:
+        times = await _current_times(client)
+        await lc7001.broadcast_diagnostics()
+        diagnostics = await client.wait(
+            lambda: client.messages("BroadcastDiagnostics")
+        )
+    now = time.time()
+    for value in [*times, diagnostics[0]["CurrentTime"]]:
+        assert now - 2 <= value <= now + 1, value
+    # UTC seconds of the boot sync, not local time.
+    assert now - 5 <= diagnostics[0]["firstSystemTime"] <= now + 1
+
+
+@pytest.mark.parametrize(
+    "emulator_options", [{"internet": False, "effective_time_zone": TZ}]
+)
+async def test_minute_syncs_once_the_internet_is_back(
+    lc7001: LC7001Emulator,
+) -> None:
+    """Without internet the clock stays seeded; the next tick after it syncs."""
+    async with RawClient(lc7001) as client:
+        await lc7001.minute()
+        diagnostics = await client.wait(
+            lambda: client.messages("BroadcastDiagnostics")
+        )
+        assert diagnostics[-1]["firstSystemTime"] == 0
+        assert diagnostics[-1]["CurrentTime"] < VALID_TIME_MIN
+
+        lc7001.internet = True
+        await lc7001.minute()
+        diagnostics = await client.wait(
+            lambda: (found := client.messages("BroadcastDiagnostics"))[1:] and found
+        )
+        now = time.time()
+        assert now - 2 <= diagnostics[-1]["CurrentTime"] <= now + 1
+        assert now - 2 <= diagnostics[-1]["firstSystemTime"] <= now + 1
+        times = await _current_times(client)
+    assert all(now - 2 <= value <= now + 2 for value in times), times
+
+
+@pytest.mark.parametrize("emulator_options", [{"effective_time_zone": TZ}])
+async def test_first_system_time_is_set_once_per_boot(
+    lc7001: LC7001Emulator,
+) -> None:
+    """Set by the first sync of a boot only; 0 again after a reboot."""
+
+    async def first_system_time(client: RawClient) -> int:
+        count = len(client.messages("BroadcastDiagnostics"))
+        await lc7001.broadcast_diagnostics()
+        frames = await client.wait(
+            lambda: (found := client.messages("BroadcastDiagnostics"))[count:]
+            and found
+        )
+        return frames[-1]["firstSystemTime"]
+
+    async with RawClient(lc7001) as client:
+        first = await first_system_time(client)
+        assert first > 0
+        # A later sync (the daily one, or after an outage) changes nothing.
+        lc7001.advance(3600)
+        assert lc7001.sync()
+        assert await first_system_time(client) == first
+
+    # Each boot's value is later, even for reboots in the same second.
+    seen = [first]
+    for _ in range(2):
+        await lc7001.reboot()
+        async with RawClient(lc7001) as client:
+            seen.append(await first_system_time(client))
+        assert seen[-1] > seen[-2]
+
+    await lc7001.reboot(internet=False)
+    async with RawClient(lc7001) as client:
+        assert await first_system_time(client) == 0
+        lc7001.internet = True
+        assert lc7001.sync()
+        later = await first_system_time(client)
+    assert later > seen[-1]
