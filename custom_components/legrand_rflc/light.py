@@ -193,8 +193,11 @@ class _Switch(LightEntity):
     def reassert_message(self) -> dict[str, Any]:
         """SetZoneProperties Power true, as before the hub forgot it.
 
-        No RampRate: the hub would reset it to 50 otherwise, and a change
-        rewrites the zone's flash sector (Sources/Socket_Task.c:6371-6372).
+        No RampRate, as in every plain command: the hub then sets the
+        zone's RampRate to 50 (Sources/Socket_Task.c:6370-6372), rewriting
+        the zone's flash sector if the stored rate differed (Sources/
+        Zones.c:316-345). The hub does not report RampRate, so it cannot be
+        sent back.
         """
         return self._hub.compose_set_zone_properties(
             self._zid, **self._on_properties()
