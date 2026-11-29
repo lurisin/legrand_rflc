@@ -57,6 +57,10 @@ goes through the module-level asyncio name, so the tests can scale it.
 
 Restart info (for a sensor and diagnostics): restart_info and
 async_add_listener().
+
+The hub's debug frames are logged: a restart announcement (reboot.
+restart_kind) at WARNING, once per kind and connection, every other one
+at DEBUG.
 """
 
 from __future__ import annotations
@@ -98,6 +102,11 @@ DIAGNOSTIC_ERRORS: Final = (
     "no_json_msg_slot:",
 )
 _BROADCAST_DIAGNOSTICS: Final = "BroadcastDiagnostics"
+
+# The tasks a watchdog frame can name: only the two cloud tasks feed the
+# watchdog (Includes/typedefs.h:44-60, Sources/Eliot_MQTT_Task.c:1473,
+# Sources/Eliot_REST_Task.c:2730).
+_WATCHDOG_TASKS: Final = {15: "cloud MQTT task", 16: "cloud REST task"}
 
 # Per-session state of a zone.
 _NEW: Final = "new"  # no report yet in this session
@@ -224,6 +233,9 @@ class Reconciler:
         self._late: tuple[reboot.Marker, list[str]] | None = None
         self._restart = RestartInfo()
         self._listeners: list[Callable[[], None]] = []
+        # Restart announcements (reboot.restart_kind) logged on this
+        # connection: the hub repeats some until it resets.
+        self._announced: set[str] = set()
         hub.on(hub.EVENT_AUTHENTICATED, self._on_authenticated)
         hub.on(hub.EVENT_DISCONNECTED, self._on_disconnected)
         hub.on(hub.EVENT_REPORT_ZONE_PROPERTIES, self._on_zone_report)
@@ -483,6 +495,7 @@ class Reconciler:
         self._trusted = False
         self._candidate = reboot.Marker()
         self._late = None
+        self._announced.clear()
 
     async def _on_zone_report(self, message: Mapping) -> None:
         hub = self._hub
@@ -494,9 +507,8 @@ class Reconciler:
 
     async def _on_marker_frame(self, message: Mapping) -> None:
         marker = self._baseline if self._trusted else self._candidate
-        if marker is None:
-            return
-        if reboot.update(marker, message, time.monotonic()):
+        # update() also sets announced_restart for a restart announcement.
+        if marker is not None and reboot.update(marker, message, time.monotonic()):
             session = self._session
             if session is not None and session.verdict is None:
                 self._evaluate()
@@ -515,8 +527,52 @@ class Reconciler:
                 value = message.get(key, 0)
                 errors[key] = value if type(value) is int else 0
             self._set_restart(diagnostic_errors=errors)
-        elif reboot.is_watchdog_normal(message):
-            self._set_restart(watchdog_normal_at=dt_util.utcnow())
+        elif (debug := reboot.parse_debug(message)) is not None:
+            if reboot.is_watchdog_normal(debug):
+                self._set_restart(watchdog_normal_at=dt_util.utcnow())
+            self._log_debug(debug)
+
+    def _log_debug(self, debug: reboot.DebugFrame) -> None:
+        """Log a debug frame; a restart announcement at WARNING.
+
+        WARNING exactly for the frames that set announced_restart (R1), so
+        the log and the verdict agree.
+        """
+        host = self._hub.host()
+        kind = reboot.restart_kind(debug)
+        if kind is None:
+            _LOGGER.debug(
+                "%s: hub debug frame: tag %r, text %r, Number %s",
+                host,
+                debug.tag,
+                debug.text,
+                debug.number,
+            )
+            return
+        if kind in self._announced:
+            return
+        self._announced.add(kind)
+        if kind == reboot.RESTART_WATCHDOG:
+            _LOGGER.warning(
+                "%s: hub watchdog: task %s (%s) stalled, the hub is restarting",
+                host,
+                "?" if debug.number is None else debug.number,
+                _WATCHDOG_TASKS.get(debug.number, "unknown task"),
+            )
+        elif kind == reboot.RESTART_SYSTEM:
+            _LOGGER.warning("%s: hub system restart: the hub is restarting", host)
+        elif kind == reboot.RESTART_FIRMWARE_INSTALL:
+            _LOGGER.warning(
+                "%s: hub firmware install returned code %s, the hub is restarting",
+                host,
+                "?" if debug.number is None else debug.number,
+            )
+        elif kind == reboot.RESTART_FORCED:
+            _LOGGER.warning(
+                "%s: hub restart timer failed, the hub is forcing a restart", host
+            )
+        else:
+            _LOGGER.warning("%s: hub announced a restart (%s)", host, kind)
 
     # ---- the verdict ----
 
