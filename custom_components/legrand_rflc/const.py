@@ -29,6 +29,10 @@ REFRESH_RETRY: Final = 10.0
 # W3), so 75 s is too short.
 VERDICT_CAP: Final = 210.0
 
+# Seconds to wait for the hub to show a zone on (Power true) after the
+# SetZoneProperties Power true of a re-assert after a restart.
+REASSERT_CONFIRM: Final = 10.0
+
 
 @dataclass
 class LegrandRFLCData:

@@ -20,12 +20,18 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity import DeviceInfo
 
 from .const import COMMAND_TIMEOUT, DOMAIN, LegrandRFLCConfigEntry
-from .hub import Hub
+from .hub import Hub, NotConnectedError
 from .reconcile import Reconciler
 
 _LOGGER: Final = logging.getLogger(__name__)
 
 PARALLEL_UPDATES: Final = 1
+
+
+def _retrieve(future: asyncio.Future) -> None:
+    """Done callback: mark an exception as retrieved (nobody may await it)."""
+    if not future.cancelled():
+        future.exception()
 
 
 class _Switch(LightEntity):
@@ -49,6 +55,9 @@ class _Switch(LightEntity):
         self._was_available: bool | None = None
         # Replies awaited by commands in flight; failed on disconnect.
         self._commands: set[asyncio.Future[None]] = set()
+        # Waiting for the hub to show the zone on (Power true in a report or
+        # a ZonePropertiesChanged): set to True then, failed on disconnect.
+        self._power_on: set[asyncio.Future[bool]] = set()
 
     @property
     def available(self) -> bool:
@@ -123,6 +132,10 @@ class _Switch(LightEntity):
         for command in self._commands:
             if not command.done():
                 command.set_exception(self._not_connected())
+        power_on, self._power_on = self._power_on, set()
+        for future in power_on:
+            if not future.done():
+                future.set_exception(NotConnectedError("not connected to the hub"))
         await self._on_availability_changed()
 
     async def _on_authenticated(self, *_args: object) -> None:
@@ -145,15 +158,70 @@ class _Switch(LightEntity):
 
     async def _zone_properties_changed(self, message: Mapping) -> None:
         """Handle zone property change events from the hub."""
+        self._reconciler.zone_changed(self._zid, message)
+        self._resolve_power_on(message)
         self._apply_properties(message)
         self.async_write_ha_state()
 
     async def _zone_report(self, message: Mapping) -> None:
-        """Apply a ReportZoneProperties reply for this zone."""
+        """Apply a ReportZoneProperties reply for this zone (or hold it)."""
         if self._hub.StatusError(message):
             return
+        self._resolve_power_on(message)
+        if self._reconciler.zone_report(self, self._zid, message):
+            self.apply_report(message)
+
+    # ---- for the Reconciler ----
+
+    def apply_report(self, message: Mapping) -> None:
+        """Apply a zone report and write the state."""
         self._apply_properties(message)
         self.async_write_ha_state()
+
+    def is_boot_default(self, properties: Mapping) -> bool:
+        """True for what every zone reports after a hub boot: Power false.
+
+        Sources/Zones.c:31-35 (InitializeZoneArray); a switch level is
+        always 100 (Sources/Socket_Task.c:6529-6546).
+        """
+        return properties.get(self._hub.POWER) is False
+
+    def _on_properties(self) -> dict[str, Any]:
+        """Keyword arguments of compose_set_zone_properties for "on"."""
+        return {"power": True}
+
+    def reassert_message(self) -> dict[str, Any]:
+        """SetZoneProperties Power true, as before the hub forgot it.
+
+        No RampRate: the hub would reset it to 50 otherwise, and a change
+        rewrites the zone's flash sector (Sources/Socket_Task.c:6371-6372).
+        """
+        return self._hub.compose_set_zone_properties(
+            self._zid, **self._on_properties()
+        )
+
+    def expect_power_on(self) -> asyncio.Future[bool]:
+        """A future set to True when the hub next shows this zone on."""
+        future: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+        future.add_done_callback(_retrieve)
+        self._power_on.add(future)
+        return future
+
+    def forget_power_on(self, future: asyncio.Future[bool]) -> None:
+        """Stop resolving future; set it to False if it is still pending."""
+        self._power_on.discard(future)
+        if not future.done():
+            future.set_result(False)
+
+    def _resolve_power_on(self, message: Mapping) -> None:
+        hub = self._hub
+        properties = message.get(hub.PROPERTY_LIST)
+        if not isinstance(properties, Mapping) or properties.get(hub.POWER) is not True:
+            return
+        power_on, self._power_on = self._power_on, set()
+        for future in power_on:
+            if not future.done():
+                future.set_result(True)
 
     def _not_connected(self) -> HomeAssistantError:
         return HomeAssistantError(
@@ -217,9 +285,14 @@ class _Switch(LightEntity):
                 # Retrieved: _on_disconnected may have failed it unawaited.
                 result.exception()
 
+    async def _async_set(self, message: dict, failed_key: str) -> None:
+        """Send a command; it ends the zone's hold or queued re-assert."""
+        self._reconciler.command(self._zid)
+        await self._async_command(message, failed_key)
+
     async def _async_switch(self, power: bool) -> None:
         """Send on/off command and await hub response."""
-        await self._async_command(
+        await self._async_set(
             self._hub.compose_set_zone_properties(self._zid, power=power),
             "switch_failed",
         )
@@ -266,6 +339,21 @@ class _Dimmer(_Switch):
     ) -> None:
         super().__init__(hub, reconciler, zid, properties)
         self._attr_brightness: int = self._to_ha(properties[hub.POWER_LEVEL])
+        # The hub's own PowerLevel (1-100) of the last frame that showed the
+        # zone on: what a re-assert sends. Never derived from brightness,
+        # which loses a step in the round trip (50 -> 127 -> 49).
+        self._hub_level: int | None = None
+        self._remember_level(properties)
+
+    def _remember_level(self, properties: Mapping) -> None:
+        hub = self._hub
+        level = properties.get(hub.POWER_LEVEL)
+        if (
+            properties.get(hub.POWER) is True
+            and type(level) is int
+            and 1 <= level <= self.US
+        ):
+            self._hub_level = level
 
     def _apply_properties(self, message: Mapping) -> None:
         """Apply zone properties including brightness."""
@@ -275,6 +363,24 @@ class _Dimmer(_Switch):
             properties = message[hub.PROPERTY_LIST]
             if hub.POWER_LEVEL in properties:
                 self._attr_brightness = self._to_ha(properties[hub.POWER_LEVEL])
+            self._remember_level(properties)
+
+    def is_boot_default(self, properties: Mapping) -> bool:
+        """Power false at PowerLevel 100 (Sources/Zones.c:31-35).
+
+        Off at another level proves a command since the boot: a JSON or RF
+        off keeps the level (Sources/Socket_Task.c:10236-10247).
+        """
+        return (
+            super().is_boot_default(properties)
+            and properties.get(self._hub.POWER_LEVEL) == self.US
+        )
+
+    def _on_properties(self) -> dict[str, Any]:
+        level = self._hub_level
+        if level is None:
+            level = self._from_ha(self.brightness or 0)
+        return {"power": True, "power_level": min(max(level, 1), self.US)}
 
     async def _async_dimmer(self, power: bool, **kwargs: Any) -> None:
         """Send dimmer command and await hub response."""
@@ -289,7 +395,7 @@ class _Dimmer(_Switch):
             properties["ramp_rate"] = min(
                 max(int(change / kwargs[ATTR_TRANSITION]), 1), 100
             )
-        await self._async_command(
+        await self._async_set(
             self._hub.compose_set_zone_properties(self._zid, **properties),
             "dimmer_failed",
         )

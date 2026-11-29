@@ -17,25 +17,41 @@ read into a reboot.Marker.
   evaluated at authentication and after every marker frame, until it
   decides or VERDICT_CAP turns it into "unknown".
 * The candidate replaces the baseline only when the session is reconciled:
-  verdict final and refresh finished. A session that drops before that
-  leaves the baseline untouched, so the next one is compared with the last
-  trusted session; a restart announced in the dropped session is carried
-  into the baseline (the reset after it is unconditional). Once reconciled,
-  the session is trusted and its frames update the baseline live (a sync
-  within the boot is an update).
+  verdict final, refresh finished, and no zone held or being re-asserted.
+  A session that drops before that leaves the baseline untouched, so the
+  next one is compared with the last trusted session; a restart announced
+  in the dropped session is carried into the baseline (the reset after it
+  is unconditional). Once reconciled, the session is trusted and its frames
+  update the baseline live (a sync within the boot is an update).
 * After an "unknown" at the cap, decide() keeps running against the old
-  baseline: a late proof of a restart logs one WARNING.
+  baseline: a late proof of a restart sends nothing and logs one WARNING.
 
-The verdict and its tier are logged at INFO, "unknown" at WARNING. Nothing
-is sent because of a verdict yet: the hub's reports are applied as they
-come.
+Holds
+-----
+"rebooted" is the only verdict that transmits. In an unreconciled session,
+a zone HA shows on whose report is the boot default (Power false, and
+PowerLevel 100 for a dimmer, Sources/Zones.c:31-35) is held: the report is
+not written and HA keeps showing it on. Every other report is applied at
+once (zones HA shows off; reports on at any level; a dimmer off at another
+level, which needs a command since the boot, Sources/Socket_Task.c:
+10236-10247). Once both the verdict and the zone's report are known:
+rebooted queues a re-assert, not_rebooted and unknown apply the report.
+Newer information ends a hold or a queued re-assert and wins: a
+ZonePropertiesChanged for the zone that carries Power (all_on/all_off
+included) or an HA command for the zone.
+
+Re-asserts run one zone at a time in one worker: SetZoneProperties Power
+true (and the remembered PowerLevel for a dimmer), never RampRate, never
+TriggerRampAllCommand, one attempt. The firmware drops an off for a zone it
+believes off (Sources/RFM100_Tasks.c:2730-2735), so without the re-assert
+a later off would leave the lamp on.
 
 Tasks
 -----
-The refresh and the cap are background tasks of the config entry, created
-with eager_start=False. The hub event handlers run in the Hub's frame
-reader: they only update state and schedule tasks, never wait.
-EVENT_DISCONNECTED cancels every task and schedules nothing, so the
+The refresh, the cap and the re-assert worker are background tasks of the
+config entry, created with eager_start=False. The hub event handlers run in
+the Hub's frame reader: they only update state and schedule tasks, never
+wait. EVENT_DISCONNECTED cancels every task and schedules nothing, so the
 disconnect that hub.cancel() causes at unload starts no work. Every wait
 goes through the module-level asyncio name, so the tests can scale it.
 
@@ -50,16 +66,23 @@ import contextlib
 import dataclasses
 import logging
 import time
+from collections import deque
 from collections.abc import Callable, Coroutine, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, Protocol
 
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.util import dt as dt_util
 
 from . import reboot
-from .const import DOMAIN, REFRESH_RETRY, VERDICT_CAP
+from .const import (
+    COMMAND_TIMEOUT,
+    DOMAIN,
+    REASSERT_CONFIRM,
+    REFRESH_RETRY,
+    VERDICT_CAP,
+)
 from .hub import Hub
 
 if TYPE_CHECKING:
@@ -75,6 +98,40 @@ DIAGNOSTIC_ERRORS: Final = (
     "no_json_msg_slot:",
 )
 _BROADCAST_DIAGNOSTICS: Final = "BroadcastDiagnostics"
+
+# Per-session state of a zone.
+_NEW: Final = "new"  # no report yet in this session
+_HELD: Final = "held"  # boot-default report kept back until the verdict
+_QUEUED: Final = "queued"  # re-assert queued
+_REASSERTING: Final = "reasserting"  # re-assert in flight
+_DONE: Final = "done"  # decided: later reports are applied as they come
+_PENDING: Final = frozenset({_HELD, _QUEUED, _REASSERTING})
+
+
+class ZoneEntity(Protocol):
+    """What the Reconciler needs from a light entity."""
+
+    entity_id: str
+
+    @property
+    def is_on(self) -> bool | None:
+        """What HA shows."""
+
+    def is_boot_default(self, properties: Mapping[str, Any]) -> bool:
+        """True for the PropertyList every zone has after a hub boot."""
+
+    def apply_report(self, message: Mapping[str, Any]) -> None:
+        """Apply a zone report and write the state."""
+
+    def reassert_message(self) -> dict[str, Any]:
+        """SetZoneProperties Power true (and the remembered level)."""
+
+    def expect_power_on(self) -> asyncio.Future[bool]:
+        """A future set to True when the hub next shows the zone on."""
+
+    def forget_power_on(self, future: asyncio.Future[bool]) -> None:
+        """Stop resolving future; set it to False if still pending."""
+
 
 @dataclass(slots=True)
 class RestartInfo:
@@ -103,13 +160,21 @@ class _Session:
     """Reconciliation state of one unreconciled session."""
 
     candidate: reboot.Marker
+    zones: dict[int, str]
     verdict: str | None = None
     tier: str | None = None
     refresh_done: bool = False
+    # Held reports by zone ID.
+    held: dict[int, Mapping[str, Any]] = field(default_factory=dict)
+    queue: deque[int] = field(default_factory=deque)
+    in_flight: int | None = None
+    confirmation: asyncio.Future[bool] | None = None
+    reasserted: list[str] = field(default_factory=list)
+    failed: list[str] = field(default_factory=list)
 
 
 class Reconciler:
-    """Refresh the light zones after authentication; detect hub restarts."""
+    """Refresh the light zones after authentication; handle hub restarts."""
 
     def __init__(
         self, hass: HomeAssistant, entry: LegrandRFLCConfigEntry, hub: Hub
@@ -118,12 +183,13 @@ class Reconciler:
         self._entry = entry
         self._hub = hub
         # Light entities by zone ID.
-        self._entities: dict[int, Any] = {}
+        self._entities: dict[int, ZoneEntity] = {}
         # Zones of the running refresh whose report has not arrived yet.
         self._waiting: set[int] = set()
         self._all_reported = asyncio.Event()
         self._refresh_task: asyncio.Task[None] | None = None
         self._cap_task: asyncio.Task[None] | None = None
+        self._worker_task: asyncio.Task[None] | None = None
         self._shut_down = False
         # Marker of the last trusted session; None before the first one.
         self._baseline: reboot.Marker | None = None
@@ -132,8 +198,9 @@ class Reconciler:
         # Marker of the session that is not trusted (yet).
         self._candidate = reboot.Marker()
         self._session: _Session | None = None
-        # After "unknown" at the cap: the old baseline, for a late proof.
-        self._late: reboot.Marker | None = None
+        # After "unknown" at the cap: (old baseline, entity ids whose
+        # report was applied at the cap) for a late proof.
+        self._late: tuple[reboot.Marker, list[str]] | None = None
         self._restart = RestartInfo()
         self._listeners: list[Callable[[], None]] = []
         hub.on(hub.EVENT_AUTHENTICATED, self._on_authenticated)
@@ -206,9 +273,12 @@ class Reconciler:
     # ---- light entities ----
 
     @callback
-    def register(self, zid: int, entity: Any) -> None:
+    def register(self, zid: int, entity: ZoneEntity) -> None:
         """Refresh zone zid, shown by entity, after every authentication."""
         self._entities[zid] = entity
+        if self._session is not None:
+            # Created from a report of this session: nothing to hold.
+            self._session.zones[zid] = _DONE
 
     @callback
     def unregister(self, zid: int) -> None:
@@ -217,6 +287,89 @@ class Reconciler:
         self._waiting.discard(zid)
         if not self._waiting:
             self._all_reported.set()
+        if (session := self._session) is not None:
+            self._release(session, zid)
+            session.zones.pop(zid, None)
+            self._maybe_reconciled()
+
+    @callback
+    def zone_report(self, entity: ZoneEntity, zid: int, message: Mapping) -> bool:
+        """Decide what to do with a successful report of zone zid.
+
+        Return True if the entity should apply it now. Runs in the frame
+        reader.
+        """
+        session = self._session
+        if session is None:
+            return True
+        state = session.zones.get(zid)
+        if state is None or state == _DONE:
+            return True
+        if state == _REASSERTING:
+            # The re-assert's own outcome decides; a Power true report is
+            # its confirmation (light.py resolves it).
+            return False
+        properties = message.get(self._hub.PROPERTY_LIST)
+        if (
+            not entity.is_on
+            or not isinstance(properties, Mapping)
+            or not entity.is_boot_default(properties)
+        ):
+            # HA shows it off, or the report proves activity since a boot.
+            self._release(session, zid)
+            self._maybe_reconciled()
+            return True
+        if session.verdict is None:
+            session.held[zid] = message
+            session.zones[zid] = _HELD
+            return False
+        if session.verdict == reboot.REBOOTED:
+            if state != _QUEUED:
+                session.zones[zid] = _QUEUED
+                session.queue.append(zid)
+                self._start_worker()
+            return False
+        # not_rebooted, or unknown: the hub's report wins.
+        session.zones[zid] = _DONE
+        self._maybe_reconciled()
+        return True
+
+    @callback
+    def zone_changed(self, zid: int, message: Mapping) -> None:
+        """A ZonePropertiesChanged of zone zid; runs in the frame reader.
+
+        One that carries Power is newer than any report: it ends a hold or
+        a queued re-assert. RampRate-only or level-only echoes do not.
+        """
+        session = self._session
+        properties = message.get(self._hub.PROPERTY_LIST)
+        if (
+            session is None
+            or not isinstance(properties, Mapping)
+            or self._hub.POWER not in properties
+        ):
+            return
+        if session.zones.get(zid) in (_NEW, _HELD, _QUEUED):
+            self._release(session, zid)
+            self._maybe_reconciled()
+
+    @callback
+    def command(self, zid: int) -> None:
+        """An HA command for zone zid is about to be sent; it ends a hold."""
+        session = self._session
+        if session is None or session.zones.get(zid) in (None, _DONE, _REASSERTING):
+            return
+        self._release(session, zid)
+        self._maybe_reconciled()
+
+    @staticmethod
+    def _release(session: _Session, zid: int) -> None:
+        """Zone zid is decided: drop its held report and queued re-assert."""
+        session.held.pop(zid, None)
+        with contextlib.suppress(ValueError):
+            session.queue.remove(zid)
+        if session.zones.get(zid) != _REASSERTING:
+            session.zones[zid] = _DONE
 
     # ---- lifecycle ----
 
@@ -240,7 +393,7 @@ class Reconciler:
 
     def _cancel(self) -> None:
         current = asyncio.current_task()
-        for name in ("_refresh_task", "_cap_task"):
+        for name in ("_refresh_task", "_cap_task", "_worker_task"):
             task: asyncio.Task[None] | None = getattr(self, name)
             if task is not None and task is not current:
                 task.cancel()
@@ -270,7 +423,10 @@ class Reconciler:
             self._refine_boot_estimate(self._baseline)
             return
         self._trusted = False
-        self._session = _Session(candidate=self._candidate)
+        self._session = _Session(
+            candidate=self._candidate,
+            zones=dict.fromkeys(self._entities, _NEW),
+        )
         self._waiting = set(self._entities)
         self._all_reported = asyncio.Event()
         if not self._waiting:
@@ -288,6 +444,7 @@ class Reconciler:
                 # later session is with a new boot.
                 self._baseline.announced_restart = True
             self._session = None
+        # Held zones keep what HA shows; the next session decides again.
         self._trusted = False
         self._candidate = reboot.Marker()
         self._late = None
@@ -366,28 +523,48 @@ class Reconciler:
             "verdict": verdict,
             "tier": tier,
             "detected_at": dt_util.utcnow(),
+            "reasserted_zones": [],
+            "failed_reasserts": [],
         }
         if verdict != reboot.NOT_REBOOTED or self._restart.boot_estimate is None:
             # A new boot, or maybe one: only this session's data counts.
             changes["boot_estimate"] = self._boot_estimate(session.candidate)
         self._set_restart(**changes)
-        if verdict == reboot.UNKNOWN:
-            _LOGGER.warning(
-                "%s: cannot tell whether the hub restarted (%s); its report "
-                "wins",
-                host,
-                f"tier {tier}"
-                if tier is not None
-                else f"no proof within {VERDICT_CAP} s",
-            )
+
+        held = sorted(session.held)
+        if verdict == reboot.REBOOTED:
+            session.held.clear()
+            for zid in held:
+                session.zones[zid] = _QUEUED
+                session.queue.append(zid)
+            self._start_worker()
+        else:
+            applied: list[str] = []
+            for zid in held:
+                message = session.held.pop(zid)
+                session.zones[zid] = _DONE
+                if (entity := self._entities.get(zid)) is not None:
+                    entity.apply_report(message)
+                    applied.append(entity.entity_id)
+            if verdict == reboot.UNKNOWN:
+                _LOGGER.warning(
+                    "%s: cannot tell whether the hub restarted (%s); its report "
+                    "wins, nothing is re-asserted; shown as reported: %s",
+                    host,
+                    f"tier {tier}"
+                    if tier is not None
+                    else f"no proof within {VERDICT_CAP} s",
+                    ", ".join(applied) or "no zone was waiting",
+                )
             if at_cap and self._baseline is not None:
-                self._late = dataclasses.replace(self._baseline)
+                self._late = (dataclasses.replace(self._baseline), applied)
         self._maybe_reconciled()
 
     def _evaluate_late(self, marker: reboot.Marker) -> None:
-        """After "unknown" at the cap: a proof that comes later."""
+        """After "unknown" at the cap: a proof that comes later sends nothing."""
         assert self._late is not None
-        verdict, tier = reboot.decide(self._late, marker)
+        base, applied = self._late
+        verdict, tier = reboot.decide(base, marker)
         if verdict is None:
             return
         self._late = None
@@ -402,10 +579,13 @@ class Reconciler:
         }
         if verdict == reboot.REBOOTED:
             _LOGGER.warning(
-                "%s: the hub had restarted (tier %s, proof after the %s s limit)",
+                "%s: the hub had restarted (tier %s, proof after the %s s "
+                "limit); nothing was re-asserted. Shown off at the limit and "
+                "maybe still on: %s",
                 host,
                 tier,
                 VERDICT_CAP,
+                ", ".join(applied) or "no zone",
             )
             changes["boot_estimate"] = self._boot_estimate(marker)
         self._set_restart(**changes)
@@ -413,8 +593,30 @@ class Reconciler:
     def _maybe_reconciled(self) -> None:
         """Promote the candidate once the session is reconciled."""
         session = self._session
-        if session is None or session.verdict is None or not session.refresh_done:
+        if (
+            session is None
+            or session.verdict is None
+            or not session.refresh_done
+            or session.held
+            or session.queue
+            or session.in_flight is not None
+            or self._worker_task is not None
+            or any(state in _PENDING for state in session.zones.values())
+        ):
             return
+        if session.verdict == reboot.REBOOTED:
+            _LOGGER.warning(
+                "%s: the hub restarted (tier %s) and forgot the zone states; "
+                "re-asserted: %s; failed: %s",
+                self._hub.host(),
+                session.tier,
+                ", ".join(session.reasserted) or "none",
+                ", ".join(session.failed) or "none",
+            )
+            self._set_restart(
+                reasserted_zones=list(session.reasserted),
+                failed_reasserts=list(session.failed),
+            )
         self._session = None
         self._baseline = session.candidate
         self._trusted = True
@@ -460,3 +662,81 @@ class Reconciler:
         if (session := self._session) is not None:
             session.refresh_done = True
             self._maybe_reconciled()
+
+    # ---- the re-assert ----
+
+    def _start_worker(self) -> None:
+        session = self._session
+        if session is not None and session.queue and self._worker_task is None:
+            self._worker_task = self._create_task(
+                self._async_reassert(session), "re-assert"
+            )
+
+    async def _async_reassert(self, session: _Session) -> None:
+        """Re-assert the queued zones one at a time."""
+        while session.queue:
+            zid = session.queue.popleft()
+            entity = self._entities.get(zid)
+            if entity is None:
+                continue
+            session.zones[zid] = _REASSERTING
+            session.in_flight = zid
+            try:
+                failure = await self._async_reassert_zone(session, entity)
+            except OSError as err:  # NotConnectedError, or what the socket stored
+                # The disconnect handler ends the session and this task.
+                _LOGGER.debug("%s: re-assert ended: %s", entity.entity_id, err)
+                return
+            session.in_flight = None
+            session.zones[zid] = _DONE
+            if failure is None:
+                session.reasserted.append(entity.entity_id)
+            else:
+                session.failed.append(entity.entity_id)
+                _LOGGER.warning("%s: re-assert failed: %s", entity.entity_id, failure)
+        self._worker_task = None
+        self._maybe_reconciled()
+
+    async def _async_reassert_zone(
+        self, session: _Session, entity: ZoneEntity
+    ) -> str | None:
+        """Send one re-assert; return None on success, else why not."""
+        hub = self._hub
+        reply: asyncio.Future[Mapping] = asyncio.get_running_loop().create_future()
+
+        async def handle(message: Mapping) -> None:
+            if not reply.done():
+                reply.set_result(message)
+
+        # Before the send: the broadcast often precedes the reply.
+        confirmation = entity.expect_power_on()
+        session.confirmation = confirmation
+        cancel: Callable[[], None] | None = None
+        done = False
+        try:
+            cancel = await hub.handle_send(handle, entity.reassert_message())
+            try:
+                message = await asyncio.wait_for(reply, COMMAND_TIMEOUT)
+            except TimeoutError:
+                done = True
+                return f"no reply within {COMMAND_TIMEOUT} s"
+            if error := hub.StatusError(message):
+                done = True
+                return f"hub error: {error.args[2] or 'hub error'}"
+            try:
+                confirmed = await asyncio.wait_for(
+                    asyncio.shield(confirmation), REASSERT_CONFIRM
+                )
+            except TimeoutError:
+                confirmed = False
+            done = True
+            if not confirmed:
+                return f"no confirmation from the hub within {REASSERT_CONFIRM} s"
+            return None
+        finally:
+            if cancel is not None:
+                cancel()
+            session.confirmation = None
+            if done:
+                # A pending off waiting for this confirmation goes on.
+                entity.forget_power_on(confirmation)
