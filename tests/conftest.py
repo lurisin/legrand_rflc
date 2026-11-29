@@ -24,6 +24,7 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.legrand_rflc import diagnostics as diagnostics_module
 from custom_components.legrand_rflc import light as light_module
+from custom_components.legrand_rflc import reconcile as reconcile_module
 from custom_components.legrand_rflc import services as services_module
 from custom_components.legrand_rflc.const import (
     COMMAND_TIMEOUT,
@@ -436,7 +437,9 @@ async def setup_integration(
 # Every timeout of the integration modules is scaled by TIME_SCALE, so a 5 s
 # wait takes 0.15 s and the ratios between the waits stay as in production.
 TIME_SCALE: Final = 0.03
-# light.py _Switch._on_authenticated waits 5.0 s for each zone's reply.
+# a574b66's light.py _Switch._on_authenticated waited 5.0 s for each zone's
+# reply inside the frame reader; the claim tests use one such wait as the
+# limit for a whole refresh.
 REFRESH_WAIT: Final = 5.0 * TIME_SCALE
 SCALED_COMMAND_TIMEOUT: Final = COMMAND_TIMEOUT * TIME_SCALE
 # Hub read timeout (20 s in production) and reconnect backoff cap.
@@ -444,7 +447,12 @@ HUB_READ_TIMEOUT: Final = Receiver.READ_TIMEOUT * TIME_SCALE
 HUB_LOOP_TIMEOUT: Final = 0.05
 
 # Modules whose asyncio name is replaced by _ScaledAsyncio.
-_SCALED_MODULES: Final = (light_module, services_module, diagnostics_module)
+_SCALED_MODULES: Final = (
+    light_module,
+    reconcile_module,
+    services_module,
+    diagnostics_module,
+)
 
 
 class _ScaledAsyncio:

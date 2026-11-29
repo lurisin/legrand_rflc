@@ -13,6 +13,7 @@ from custom_components.legrand_rflc.const import DOMAIN, LegrandRFLCData
 from custom_components.legrand_rflc.diagnostics import (
     async_get_config_entry_diagnostics,
 )
+from custom_components.legrand_rflc.reconcile import Reconciler
 
 from .conftest import MOCK_HOST, MOCK_KEY_HEX, MOCK_MAC, MockHub, make_zone
 
@@ -32,7 +33,9 @@ async def test_diagnostics_connected(hass: HomeAssistant) -> None:
         unique_id=MOCK_HOST,
     )
     entry.add_to_hass(hass)
-    entry.runtime_data = LegrandRFLCData(hub=hub)
+    entry.runtime_data = LegrandRFLCData(
+        hub=hub, reconciler=Reconciler(hass, entry, hub)
+    )
 
     diag = await async_get_config_entry_diagnostics(hass, entry)
 
@@ -58,7 +61,9 @@ async def test_diagnostics_disconnected(hass: HomeAssistant) -> None:
         unique_id=MOCK_HOST,
     )
     entry.add_to_hass(hass)
-    entry.runtime_data = LegrandRFLCData(hub=hub)
+    entry.runtime_data = LegrandRFLCData(
+        hub=hub, reconciler=Reconciler(hass, entry, hub)
+    )
 
     diag = await async_get_config_entry_diagnostics(hass, entry)
 
@@ -73,7 +78,9 @@ def _entry(hass: HomeAssistant, hub: MockHub) -> MockConfigEntry:
         unique_id=MOCK_HOST,
     )
     entry.add_to_hass(hass)
-    entry.runtime_data = LegrandRFLCData(hub=hub)
+    entry.runtime_data = LegrandRFLCData(
+        hub=hub, reconciler=Reconciler(hass, entry, hub)
+    )
     return entry
 
 

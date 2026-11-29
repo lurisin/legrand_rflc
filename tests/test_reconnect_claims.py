@@ -1,14 +1,16 @@
 """Claims F1-F4 about reconnection, on the real hub.py and integration.
 
-Every test states the correct behaviour. A test that fails on the code at
-a574b66 is marked ``xfail(strict=True)`` with the claim id, and ``raises=``
-names the failure that was observed there, so a broken harness is not taken
-for the bug. The fix removes the marker. The observed failure is in each
-docstring ("a574b66: ...").
+Every test states the correct behaviour. The 12 claim tests that failed on
+the code at a574b66 were marked ``xfail(strict=True)`` there, with the
+claim id and the observed failure in ``raises=``; they pass on this branch
+and the markers are gone. Each docstring still records the failure that
+was observed on a574b66 ("a574b66: ..."). The tests that passed on a574b66
+too are the controls, and say so.
 
-All timeouts of the integration are scaled by TIME_SCALE (conftest.py): the
-5 s per-zone refresh wait is REFRESH_WAIT and COMMAND_TIMEOUT is
-SCALED_COMMAND_TIMEOUT, so the ratios are as in production.
+All timeouts of the integration are scaled by TIME_SCALE (conftest.py), so
+the ratios are as in production: COMMAND_TIMEOUT is SCALED_COMMAND_TIMEOUT,
+and REFRESH_WAIT, a574b66's 5 s per-zone refresh wait, is the limit for a
+whole refresh.
 
 Where a test needs the hub's report to be applied after a reconnection, it
 first lets the hub send its minute broadcasts, so that a reboot check based
@@ -112,11 +114,6 @@ def _hub_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
 # ---- F1: the refresh after a reconnection blocks the frame reader ----
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="F1: the refresh waits for each reply inside the frame reader",
-)
 async def test_f1_refresh_replies_are_read_at_once(
     hass: HomeAssistant,
     emulated_setup: EmulatedIntegration,
@@ -138,11 +135,6 @@ async def test_f1_refresh_replies_are_read_at_once(
     assert REFRESH_TIMEOUT_LOG not in caplog.text
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="F1: one missing reply delays every other reply of the refresh",
-)
 async def test_f1_one_slow_reply_does_not_delay_the_others(
     hass: HomeAssistant, emulated_setup: EmulatedIntegration
 ) -> None:
@@ -171,11 +163,6 @@ async def test_f1_one_slow_reply_does_not_delay_the_others(
     )
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="F1: the hub's report is applied only after N per-zone timeouts",
-)
 async def test_f1_changed_zones_are_applied_promptly(
     hass: HomeAssistant, emulated_setup: EmulatedIntegration
 ) -> None:
@@ -195,11 +182,6 @@ async def test_f1_changed_zones_are_applied_promptly(
     assert done - t_auth < REFRESH_WAIT, f"applied after {done - t_auth:.3f} s"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=HomeAssistantError,
-    reason="F1: a light command during the refresh times out",
-)
 async def test_f1_command_during_refresh_succeeds(
     hass: HomeAssistant, emulated_setup: EmulatedIntegration
 ) -> None:
@@ -220,11 +202,6 @@ async def test_f1_command_during_refresh_succeeds(
     await emulated_setup.wait_states({2: STATE_OFF})
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="F1: wall-switch broadcasts are read only after the refresh",
-)
 async def test_f1_wall_switch_during_refresh_is_applied_promptly(
     hass: HomeAssistant, emulated_setup: EmulatedIntegration
 ) -> None:
