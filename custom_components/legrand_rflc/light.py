@@ -451,7 +451,10 @@ class _Dimmer(_Switch):
         """Power false at PowerLevel 100 (Sources/Zones.c:31-35).
 
         Off at another level proves a command since the boot: a JSON or RF
-        off keeps the level (Sources/Socket_Task.c:10236-10247).
+        off keeps the level (Sources/Socket_Task.c:10236-10247). That
+        command may have sent no RF: a level set for a zone the hub believes
+        off is stored and broadcast without RF (Sources/RFM100_Tasks.c:
+        2730-2749).
         """
         return (
             super().is_boot_default(properties)

@@ -43,7 +43,8 @@ PowerLevel 100 for a dimmer, Sources/Zones.c:31-35) is held: the report is
 not written and HA keeps showing it on. Every other report is applied at
 once (zones HA shows off; reports on at any level; a dimmer off at another
 level, which needs a command since the boot, Sources/Socket_Task.c:
-10236-10247). Once both the verdict and the zone's report are known:
+10236-10247, though maybe one that sent no RF, Sources/RFM100_Tasks.c:
+2730-2749). Once both the verdict and the zone's report are known:
 rebooted queues a re-assert, not_rebooted and unknown apply the report.
 Newer information ends a hold or a queued re-assert and wins: a
 ZonePropertiesChanged for the zone that carries Power (all_on/all_off
