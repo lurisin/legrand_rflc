@@ -27,13 +27,14 @@ from homeassistant.const import (
     STATE_UNAVAILABLE,
 )
 from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 
 from custom_components.legrand_rflc import reboot
 from custom_components.legrand_rflc import reconcile as reconcile_module
-from custom_components.legrand_rflc.const import DOMAIN
+from custom_components.legrand_rflc.const import DOMAIN, REASSERT_CONFIRM
 from custom_components.legrand_rflc.reconcile import Reconciler
 
-from .conftest import EmulatedIntegration
+from .conftest import TIME_SCALE, EmulatedIntegration
 from .lc7001_emulator import (
     DIMMER,
     SWITCH,
@@ -54,6 +55,7 @@ LEVEL = 75
 SHOWN = {SWITCH_ON: STATE_ON, DIMMER_ON: STATE_ON, ZONE_OFF: STATE_OFF}
 # A cap that the scaled asyncio turns into 0.3 s.
 SHORT_CAP = 10.0
+SCALED_REASSERT_CONFIRM = REASSERT_CONFIRM * TIME_SCALE
 
 HELD = "held"
 QUEUED = "queued"
@@ -662,6 +664,71 @@ async def test_off_during_a_hold_is_on_then_off(
         other,
     ]
     assert emulated.state(zid) == STATE_OFF and not lamp.lamp_on
+
+
+@pytest.mark.parametrize("ending", ["report", "no-sign", "drop"])
+async def test_off_before_the_zones_report_is_on_then_off(
+    hass: HomeAssistant,
+    emulated_setup: EmulatedIntegration,
+    caplog: pytest.LogCaptureFixture,
+    ending: str,
+) -> None:
+    """An off for an unreported zone HA shows on, in an unreconciled session.
+
+    No reboot: the hub believes the switch on, so step 1 is a same-state
+    on that it drops without a broadcast. The sign that the hub believes
+    the zone on is then its report (held back here until released); with
+    no sign at all the off goes after REASSERT_CONFIRM with a WARNING; a
+    drop during the wait fails the command at once.
+    """
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    hall = emulated.entity_id(SWITCH_ON)
+    number = len(emulator.connections) + 1
+    held = emulator.hold_replies(
+        lambda conn, request: conn == number
+        and request.get("Service") == "ReportZoneProperties"
+        and request.get("ZID") == SWITCH_ON
+    )
+    assert await _outage(emulated) == number
+    await _wait_zones(emulated, {SWITCH_ON: "new", DIMMER_ON: DONE})
+    call = asyncio.create_task(_call_light(hass, SERVICE_TURN_OFF, hall))
+    await emulator.wait_request("SetZoneProperties", connection=number, zid=SWITCH_ON)
+    start = asyncio.get_running_loop().time()
+    lamp = emulator.zones[SWITCH_ON]
+
+    if ending == "drop":
+        await emulator.drop()
+        with pytest.raises(HomeAssistantError) as error:
+            await call
+        assert error.value.translation_key == "not_connected"
+        elapsed = asyncio.get_running_loop().time() - start
+        assert elapsed < SCALED_REASSERT_CONFIRM / 2, f"failed after {elapsed:.3f} s"
+        assert lamp.lamp_on
+        return
+
+    if ending == "report":
+        await emulator.release_replies(held)
+    await call
+    elapsed = asyncio.get_running_loop().time() - start
+
+    assert [p for z, p in _set_zone_requests(emulated, number) if z == SWITCH_ON] == [
+        {"Power": True},
+        {"Power": False},
+    ]
+    assert emulator.rf(SWITCH_ON, power=True, connection=number)[0].transmitted is False
+    assert not lamp.lamp_on and not lamp.power
+    await emulated.wait_states({SWITCH_ON: STATE_OFF})
+    warnings = _records(caplog, LIGHT_LOGGER)
+    if ending == "report":
+        assert elapsed < SCALED_REASSERT_CONFIRM / 2, f"done after {elapsed:.3f} s"
+        assert warnings == []
+    else:
+        assert elapsed >= SCALED_REASSERT_CONFIRM
+        assert warnings == [
+            f"{hall}: the hub did not show the light on within "
+            f"{REASSERT_CONFIRM} s; sending the off anyway"
+        ]
 
 
 async def test_off_during_a_reassert_reuses_its_confirmation(
