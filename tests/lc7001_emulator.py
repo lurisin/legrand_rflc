@@ -2,9 +2,10 @@
 
 ``LC7001Emulator`` is an asyncio TCP server on 127.0.0.1 (ephemeral port) that
 talks to the real vendored ``hub.py`` over a real socket. Where it matters the
-behaviour follows the LC7001 4.7.x firmware source (Embedded/Sources, GPLv2);
-the comments cite ``File.c:line`` (approximate) for what was read there and
-say "assumption" for what was not confirmed.
+behaviour follows the LC7001 4.7.x firmware source (GPLv2). The comments cite
+``File.c:line`` for ``Sources/File.c`` and ``Includes/file.h:line`` under the
+tree's ``Embedded/`` directory; ``~line`` marks an approximate line, and
+"assumption" what was not confirmed there.
 
 The emulator keeps two views of every zone:
 
@@ -16,6 +17,13 @@ The emulator keeps two views of every zone:
 Every RF decision is recorded in ``rf_log`` so a test can tell whether a lamp
 would really have changed, including commands the firmware drops because the
 hub believes the zone is already in the requested state.
+
+What a reboot check reads is modelled per boot: the clock seeded to
+DEFAULT_SYSTEM_TIME and set by a time sync only with ``internet``,
+firstSystemTime, the memory counters, the shared Seqno and the debug frames
+that announce a restart. ``advance()`` moves the hub's clocks without
+sleeping. By default the RF task's broadcast precedes a command's reply
+(``broadcast_before_reply``).
 
 Nothing here depends on Home Assistant.
 """
@@ -44,7 +52,7 @@ DIMMER: Final = "Dimmer"
 # Zones.c:31-35 InitializeZoneArray(): at boot every zone is off at level 100.
 BOOT_POWER: Final = False
 BOOT_POWER_LEVEL: Final = 100
-# Socket_Task.c ~6400: HandleSetZoneProperties() resets RampRate to 50.
+# Socket_Task.c:6371-6372: HandleSetZoneProperties() resets RampRate to 50.
 DEFAULT_RAMP_RATE: Final = 50
 MAX_POWER_LEVEL: Final = 100
 
@@ -152,7 +160,7 @@ class EmulatedZone:
 
     def __post_init__(self) -> None:
         if self.device_type == SWITCH:
-            # Socket_Task.c ~6520: a switch level is always 100.
+            # Socket_Task.c:6529-6546: a switch level is always 100.
             self.power_level = MAX_POWER_LEVEL
         if self.lamp_on is None:
             self.lamp_on = self.power
@@ -164,7 +172,7 @@ class EmulatedZone:
 
         ALL_PROPERTIES_BITMASK is 0x37, "don't include ramp rate"
         (Includes/defines.h:182-187), in BuildZonePropertiesObject's order
-        (Socket_Task.c:6686-6760). Power is the hub's belief (state).
+        (Socket_Task.c:6686-6760). Power is the hub's belief, not the lamp.
         """
         return {
             "Name": self.name,
@@ -277,7 +285,7 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
         self.key = key
         # The firmware chooses the mode per connection (Socket_Task.c ~2780).
         self.auth = auth or (AUTH_CHALLENGE if key is not None else AUTH_NONE)
-        # Socket_Task.c ~3343, defines.h ~38: a ping goes to a socket that
+        # Socket_Task.c:3343, Includes/defines.h:38: a ping goes to a socket that
         # was sent nothing for MAX_SOCKET_QUIET_TIME (5000 ms) since accept or
         # since the last delivered frame.
         self.ping_interval = ping_interval
@@ -359,7 +367,8 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
         # wraps (see _next_seqno).
         self.msg_seqno = 0
         # Malloc_Count:/Free_Count: count every jansson allocation and free
-        # (memory.c:76, :116): 0 at boot, then they only grow (mod 2**32).
+        # (jansson/memory.c:76, :116): 0 at boot, then they only grow
+        # (mod 2**32).
         self.malloc_count = 0
         self.free_count = 0
         self.free_memory_low_water = self.free_memory
@@ -494,7 +503,7 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
             await asyncio.sleep(downtime)
         for zone in self.zones.values():
             # Zones.c:31-35: state and level live in RAM only. Name, type and
-            # RampRate are in the flash record (typedefs.h:157-166): kept.
+            # RampRate are in the flash record (Includes/typedefs.h:157-166).
             zone.power = BOOT_POWER
             zone.power_level = BOOT_POWER_LEVEL
         self._boot()
@@ -815,7 +824,7 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
             reply["PropertyList"] = zone.property_list()
 
     def _handle_SetZoneProperties(self, conn, request, reply):  # noqa: N802
-        """Socket_Task.c ~6291-6470 and RFM100_Tasks.c ~2669-2790.
+        """Socket_Task.c:6291-6470 and RFM100_Tasks.c:2669-2800.
 
         The reply carries only ID, Service and Status (no ZID). A change in
         Power/PowerLevel is reported later by a ZonePropertiesChanged
@@ -907,7 +916,12 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
         source: str,
         connection: int | None = None,
     ) -> None:
-        """RFM100_Tasks.c ~2669 HandleTransmitTaskMessage()."""
+        """RFM100_Tasks.c:2669-2800 HandleTransmitTaskMessage().
+
+        The decision is taken against the hub's belief: on at the same level
+        or off and staying off sends no RF (:2712-2735); off with a new level
+        stores and broadcasts it (:2736-2749).
+        """
         transmit = True
         level_broadcast = False
         if zone.power == power:
@@ -1009,7 +1023,7 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
         return _Actions(before=[ramp_all])
 
     def system_properties(self) -> dict[str, Any]:
-        """PropertyList of ReportSystemProperties (Socket_Task.c ~8182)."""
+        """PropertyList of ReportSystemProperties (Socket_Task.c:8172-8351)."""
         return {
             "AddALight": self.add_a_light,
             "TimeZone": self.time_zone,
@@ -1083,7 +1097,7 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
                 await self._send_message(conn, message)
 
     async def broadcast_zone_changed(self, zid: int) -> None:
-        """RFM100_Tasks.c ~2773: ZID, PropertyList Power and PowerLevel."""
+        """RFM100_Tasks.c:2766-2786: ZID, PropertyList, ID, Service, Status."""
         zone = self.zones[zid]
         await self.broadcast(
             {
@@ -1202,7 +1216,7 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
         service: str | None = "Watchdog:",
         data: str = "Task has stalled - REBOOT",
     ) -> dict[str, Any]:
-        """Default: what RFM100_Tasks.c ~1594-1720 sends before a reset."""
+        """Default: what RFM100_Tasks.c:1711-1716 sends before a reset."""
         message = self.debug_message(number, service, data)
         await self.broadcast(message)
         return message
@@ -1298,7 +1312,7 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
         await self.broadcast_diagnostics()
 
     async def ping(self, connection: int | None = None) -> None:
-        """Socket_Task.c ~3343: PingSeq counts per connection."""
+        """Socket_Task.c:3343-3359: PingSeq counts per connection."""
         for conn in self.connections:
             if conn.open and conn.json_enabled and connection in (None, conn.number):
                 conn.ping_seq += 1
