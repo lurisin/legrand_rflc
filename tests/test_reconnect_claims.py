@@ -588,11 +588,6 @@ async def test_f3_no_request_reaches_hub_before_reauthentication(
 # ---- F4: the read timeout is logged as "OSError " ----
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="F4: TimeoutError is caught by except OSError and logged as 'OSError '",
-)
 async def test_f4_read_timeout_is_logged_as_timeout(
     hass: HomeAssistant,
     emulated_setup: EmulatedIntegration,

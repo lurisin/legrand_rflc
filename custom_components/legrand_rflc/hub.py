@@ -11,6 +11,15 @@
 #   connection ends, without calling them, before EVENT_DISCONNECTED;
 #   Connector.loop resets the authenticated flag when a connection ends,
 #   without emitting EVENT_UNAUTHENTICATED;
+#   _EventEmitter._emit logs an Exception raised by a handler and goes on
+#   with the next handler (BaseException, such as _Result, still
+#   propagates), so a failing handler no longer ends loop();
+#   Connector.loop emits EVENT_CONNECTED inside the try whose finally emits
+#   EVENT_DISCONNECTED;
+#   Connector.loop catches TimeoutError before OSError (it is a subclass),
+#   logs it as a read timeout or an authentication timeout, and logs connect
+#   errors with host and port;
+#   correct the AppContextId comment;
 #   otherwise vendored as-is to resolve PyPI install failures
 
 """asyncio (aio) Legrand Adorne LC7001 Hub interface.
@@ -62,7 +71,7 @@ class Composer:
     """Composer of messages."""
 
     # message keys
-    APP_CONTEXT_ID: Final = "AppContextId"  # echoed in reply
+    APP_CONTEXT_ID: Final = "AppContextId"  # echoed in broadcasts, not replies
     _ID: Final = "ID"  # echoed in reply
     PROPERTY_LIST: Final = "PropertyList"
     SCENE_LIST: Final = "SceneList"
@@ -444,12 +453,27 @@ class _EventEmitter:
         return self
 
     async def _emit(self, name: str, *event):
-        """Emit *event to all handlers for name."""
+        """Emit *event to all handlers for name.
+
+        An Exception raised by a handler is logged and the next handler
+        runs; it never reaches the caller (the frame reader). A
+        BaseException that is not an Exception (such as _Result, a
+        CancelledError) propagates."""
         if name in self._handlers:
             # iterate over a copy so that a handler may change the handlers
             handlers = self._handlers[name].copy()
             for handler in handlers:
-                await handler(*event)
+                try:
+                    await handler(*event)
+                except OSError as error:
+                    _logger.warning(
+                        "handler for %s failed: %s: %s",
+                        name,
+                        type(error).__name__,
+                        error,
+                    )
+                except Exception:  # pylint: disable=broad-except
+                    _logger.exception("handler for %s failed", name)
         return self
 
 
@@ -797,15 +821,22 @@ class Connector(Authenticator):
                         # connection success, will be closed with context exit
                         count = 0
                         self._reader, self._writer = connection
-                        await self._emit(self.EVENT_CONNECTED)
                         try:
+                            await self._emit(self.EVENT_CONNECTED)
                             return await self.session()
+                        except TimeoutError:
+                            # before OSError: TimeoutError is an OSError
+                            if self._authenticated:
+                                _logger.warning(
+                                    "no frame from the hub for %s s (read timeout)",
+                                    self._read_timeout,
+                                )
+                            else:
+                                _logger.warning("timeout during authentication")
                         except EOFError:
                             _logger.warning("EOFError")
                         except OSError as error:
                             _logger.warning("OSError %s", error)
-                        except asyncio.TimeoutError:
-                            _logger.warning("asyncio.TimeoutError")
                         finally:
                             self._reader, self._writer = None, None
                             # the next connection must authenticate again
@@ -816,7 +847,9 @@ class Connector(Authenticator):
                     # connection error
                     if self._loop_timeout < 0:
                         raise
-                    _logger.warning("OSError %s", error)
+                    _logger.warning(
+                        "cannot connect to %s:%s: %s", self._host, self._port, error
+                    )
                     # reconnect after exponential backoff
                     await asyncio.sleep(min(2 ** count, self._loop_timeout))
                     count += 1
