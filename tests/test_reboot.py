@@ -1004,7 +1004,7 @@ def test_seqno_and_pingseq_are_never_markers() -> None:
     assert decide(baseline, candidate) == (NOT_REBOOTED, TIER_FIRST_SYNC)
 
 
-# ---- the tiers never fire outside the spec's conditions ----
+# ---- the tiers never fire outside their plain conditions ----
 
 _CT_CASES: Final = [
     None,
@@ -1059,7 +1059,11 @@ def _grid() -> Iterable[tuple[Marker, Marker]]:
 
 
 def _spec_condition(tier: str, baseline: Marker, candidate: Marker) -> bool:
-    """The tier's condition as spec_b.md section 2 words it."""
+    """The tier's plain condition, without the narrowing reboot.py adds.
+
+    That narrowing is R2's seeded-clock plausibility window, R4's need for
+    both counters, and R3 pending while firstSystemTime is unknown.
+    """
     if tier == TIER_MCUID:
         return (
             baseline.mcuid is not None
@@ -1094,7 +1098,7 @@ def _spec_condition(tier: str, baseline: Marker, candidate: Marker) -> bool:
 
 
 def test_tiers_fire_only_within_the_spec_conditions() -> None:
-    """Narrowed tiers: every decision also meets the spec's own condition."""
+    """Narrowed tiers: every decision also meets the plain condition."""
     expected = {
         TIER_MCUID: {UNKNOWN},
         TIER_ANNOUNCED: {REBOOTED},
