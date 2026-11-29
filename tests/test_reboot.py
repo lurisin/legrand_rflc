@@ -807,6 +807,20 @@ def test_r2_synced_then_seeded(tz: int) -> None:
     assert decide(baseline, candidate) == (REBOOTED, TIER_SEEDED_CLOCK)
 
 
+def test_r2_firmware_constants_and_the_synced_edge() -> None:
+    """The firmware's seed and validity threshold, and the threshold itself.
+
+    Includes/defines.h:159-161 and Includes/typedefs.h:82; a CurrentTime of
+    exactly VALID_TIME_MIN counts as synced.
+    """
+    assert SEEDED_TIME == 1429810320
+    assert VALID_TIME_MIN == 1575158400
+    baseline = synced(1000.0, current_time=VALID_TIME_MIN)
+    assert decide(baseline, seeded(30, 1300.0)) == (REBOOTED, TIER_SEEDED_CLOCK)
+    below = synced(1000.0, current_time=VALID_TIME_MIN - 1, first=None)
+    assert decide(below, seeded(30, 1300.0)) == (None, None)
+
+
 def test_r2_allows_the_first_tick_dst_shift() -> None:
     """The first minute tick can move a seeded clock's offset by 3600 s."""
     baseline = synced(1000.0)
