@@ -510,6 +510,42 @@ async def test_disconnect_cancels_the_refresh(
     ) == 1
 
 
+async def test_quick_reconnection_runs_one_refresh(
+    hass: HomeAssistant,
+    emulated_setup: EmulatedIntegration,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A drop during the refresh and a reconnection at once: one refresh.
+
+    A refresh of the dropped connection that ran on would ask the new
+    connection again for its missing zones and end its refresh early.
+    """
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    emulator.drop_replies(
+        lambda _conn, request: request.get("Service") == "ReportZoneProperties"
+        and request.get("ZID") == 1
+    )
+    first = len(emulator.connections) + 1
+    authentications = emulated.event_count("authenticated")
+    await emulator.drop()
+    await emulator.wait_authenticated(first)
+    await emulated.wait_hub_event("authenticated", authentications + 1)
+    await emulator.wait_request("ReportZoneProperties", connection=first, zid=1)
+    await emulator.drop()
+    again = await emulator.wait_authenticated(first + 1)
+    await emulated.wait_hub_event("authenticated", authentications + 2)
+    await asyncio.sleep(SCALED_REFRESH_RETRY * 3)
+
+    assert len(
+        emulator.requests("ReportZoneProperties", connection=again.number, zid=1)
+    ) == 2
+    warnings = [
+        m for m in _messages(caplog, RECONCILE_LOGGER) if "no report from the hub" in m
+    ]
+    assert len(warnings) == 1, warnings
+
+
 async def test_refresh_ends_quietly_on_a_socket_error(
     hass: HomeAssistant, emulated_setup: EmulatedIntegration
 ) -> None:
