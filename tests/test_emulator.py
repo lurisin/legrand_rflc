@@ -573,8 +573,12 @@ async def test_first_system_time_is_set_once_per_boot(
             seen.append(await first_system_time(client))
         assert seen[-1] > seen[-2]
 
+    # A synced boot, then a boot without internet: the clock is seeded again.
+    async with RawClient(lc7001) as client:
+        assert all(value >= VALID_TIME_MIN for value in await _current_times(client))
     await lc7001.reboot(internet=False)
     async with RawClient(lc7001) as client:
+        assert all(value < VALID_TIME_MIN for value in await _current_times(client))
         assert await first_system_time(client) == 0
         lc7001.internet = True
         assert lc7001.sync()
