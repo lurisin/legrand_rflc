@@ -67,6 +67,30 @@ ANNOUNCE_SYSTEM_RESTART: Final = "system_restart"
 ANNOUNCE_FIRMWARE_INSTALL: Final = "firmware_install"
 ANNOUNCE_FORCED_RESTART: Final = "forced_restart"
 
+# Event_Task.c:387-480: error counters that BroadcastDiagnostics carries
+# only when nonzero, in this order (both blocks are compiled in,
+# Event_Task.c:50-51). RAM globals: 0 again at boot.
+DIAGNOSTIC_COUNTERS: Final = (
+    "other_send_err:",
+    "other_recv_err:",
+    "last_send_err:",
+    "last_recv_err:",
+    "rs232MsgAllocErr:",
+    "rfm100MsgAllocErr:",
+    "socketMonMsgAllocErr:",
+    "updateTaskMsgAllocErr:",
+    "json_err:",
+    "qmotion_try_find:",
+    "qmotion_found:",
+    "qmotion_try_add:",
+    "qmotion_add_success:",
+    "qmotion_add_shades:",
+    "qmotion_send_error:",
+    "qmotion_recv_error:",
+    "qmotion_missed_packet:",
+    "no_json_msg_slot:",
+)
+
 # Includes/globals.h:352: msgSequenceNum is an unsigned short.
 SEQNO_MASK: Final = 0xFFFF
 # Sources/jansson/memory.c:23-24: malloc_count/free_count are 32-bit
@@ -247,6 +271,7 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
         free_memory: int = 40000,
         effective_time_zone: int = 0,
         broadcast_before_reply: bool = True,
+        mcuid: str = "00000000 00000000 00000000 00000000",
     ) -> None:
         self.mac = mac
         self.key = key
@@ -268,6 +293,9 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
         self.internet = internet
         self.firmware_version = firmware_version
         self.free_memory = free_memory
+        # The MCU's unique ID, "%08X %08X %08X %08X" (Event_Task.c:336-337):
+        # another value is another hub.
+        self.mcuid = mcuid
         # Seconds east of UTC, DST included (EffectiveTimeZone, Socket_Task.c
         # :8313). Kept in flash, so a reboot keeps it.
         self.time_zone = effective_time_zone
@@ -337,6 +365,8 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
         self.free_memory_low_water = self.free_memory
         self.connection_sequence_num = 0
         self.debug_count = 0
+        # Set a DIAGNOSTIC_COUNTERS key to make BroadcastDiagnostics carry it.
+        self.diagnostic_counters: dict[str, int] = {}
         # Event_Task.c:2604-2617: the timer task syncs right after seeding,
         # about 1 s after boot and before a client can authenticate. The
         # emulator does it at once (it accepts no connection before).
@@ -1099,9 +1129,9 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
         return message
 
     def diagnostics_message(self, **overrides: Any) -> dict[str, Any]:
-        """Event_Task.c ~314-489 broadcastDiagnostics().
+        """Event_Task.c:314-489 broadcastDiagnostics().
 
-        It takes the next Seqno too (~486), so a minute tick advances the
+        It takes the next Seqno too (:486), so a minute tick advances the
         shared sequence by two.
         """
         self._allocate()
@@ -1114,10 +1144,15 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
             "MACAddress": ":".join(
                 self.mac[i : i + 2] for i in range(6, 12, 2)
             ),
-            "MCUID": "00000000 00000000 00000000 00000000",
+            "MCUID": self.mcuid,
             "connectionSequenceNum": self.connection_sequence_num,
             "FirstTimeRecorded": "Undefined",
             "AuthExempt": "Yes" if self.auth == AUTH_NONE else "No",
+        }
+        for key in DIAGNOSTIC_COUNTERS:
+            if self.diagnostic_counters.get(key):
+                message[key] = self.diagnostic_counters[key]
+        message |= {
             "task_heartbeat_bitmask:": 0,
             "CurrentTime": self.current_time(),
             "uSec": 0,

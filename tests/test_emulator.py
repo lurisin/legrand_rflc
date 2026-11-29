@@ -1027,3 +1027,47 @@ async def test_rf_broadcast_and_reply_order(
         "Status": "Success",
     }
     assert _zone_changed(0, False, 75) in frames
+
+
+# ---- BroadcastDiagnostics fields ----
+
+OTHER_MCUID = "0012ABCD 00000001 00000002 00000003"
+
+
+@pytest.mark.parametrize("emulator_options", [{"mcuid": OTHER_MCUID}])
+async def test_diagnostics_fields(lc7001: LC7001Emulator) -> None:
+    """MCUID, and error counters only when nonzero, before the heartbeat."""
+    lc7001.diagnostic_counters = {"no_json_msg_slot:": 2, "rfm100MsgAllocErr:": 5}
+    async with RawClient(lc7001) as client:
+        frame = await _broadcast_and_read(
+            client, lc7001.broadcast_diagnostics, "diagnostics"
+        )
+    assert frame["MCUID"] == OTHER_MCUID
+    assert list(frame) == [
+        "ID",
+        "Service",
+        "FirmwareVersion",
+        "firstSystemTime",
+        "MACAddress",
+        "MCUID",
+        "connectionSequenceNum",
+        "FirstTimeRecorded",
+        "AuthExempt",
+        "rfm100MsgAllocErr:",
+        "no_json_msg_slot:",
+        "task_heartbeat_bitmask:",
+        "CurrentTime",
+        "uSec",
+        "Seqno",
+        "Status",
+    ]
+    assert frame["rfm100MsgAllocErr:"] == 5
+    assert "socketMonMsgAllocErr:" not in frame  # 0: absent
+
+    await lc7001.reboot()
+    async with RawClient(lc7001) as client:
+        frame = await _broadcast_and_read(
+            client, lc7001.broadcast_diagnostics, "diagnostics"
+        )
+    assert frame["MCUID"] == OTHER_MCUID
+    assert "rfm100MsgAllocErr:" not in frame and "no_json_msg_slot:" not in frame
