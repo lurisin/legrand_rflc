@@ -684,3 +684,154 @@ async def test_minute_sends_time_memory_then_diagnostics(
     assert "Seqno" not in time_change
     assert frames[2]["Seqno"] == frames[1]["Seqno"] + 1
     assert abs(time_change["PropertyList"]["CurrentTime"] - time.time()) <= 2
+
+
+# ---- Zone reports, boot defaults and same-state commands ----
+
+
+async def _set_zone(
+    client: RawClient, zid: int, **properties: Any
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """SetZoneProperties: its reply and the other frames it caused.
+
+    A ListZones request after it is the barrier: the hub handles one
+    request at a time per connection, so whatever the command broadcasts
+    is sent before the barrier's reply.
+    """
+    start = len(client.frames)
+    request_id = await client.send(
+        {"Service": "SetZoneProperties", "ZID": zid, "PropertyList": properties}
+    )
+    barrier = await client.request({"Service": "ListZones"})
+    frames = [
+        frame
+        for frame in client.frames[start:]
+        if frame.get("Service") != "ping" and frame is not barrier
+    ]
+    reply = next(frame for frame in frames if frame.get("ID") == request_id)
+    return reply, [frame for frame in frames if frame is not reply]
+
+
+def _zone_changed(zid: int, power: bool, power_level: int) -> dict[str, Any]:
+    """The RF task's ZonePropertiesChanged (RFM100_Tasks.c:2766-2780)."""
+    return {
+        "ZID": zid,
+        "PropertyList": {"PowerLevel": power_level, "Power": power},
+        "ID": 0,
+        "Service": "ZonePropertiesChanged",
+        "Status": "Success",
+    }
+
+
+async def test_zone_report_keys_and_error_reply(lc7001: LC7001Emulator) -> None:
+    """Name, DeviceType, PowerLevel, Power (no RampRate); errors have no ZID."""
+    async with RawClient(lc7001) as client:
+        reply = await client.request({"Service": "ReportZoneProperties", "ZID": 0})
+        error = await client.request({"Service": "ReportZoneProperties", "ZID": 9})
+    assert reply == {
+        "ID": reply["ID"],
+        "Service": "ReportZoneProperties",
+        "ZID": 0,
+        "PropertyList": {
+            "Name": "Living Room",
+            "DeviceType": "Dimmer",
+            "PowerLevel": 75,
+            "Power": True,
+        },
+        "Status": "Success",
+    }
+    assert list(reply["PropertyList"]) == [
+        "Name",
+        "DeviceType",
+        "PowerLevel",
+        "Power",
+    ]
+    assert error["Status"] == "Error"
+    assert error["Service"] == "ReportZoneProperties"
+    assert set(error) == {"ID", "Service", "Status", "ErrorText", "ErrorCode"}
+
+
+async def test_boot_defaults_every_zone_off_at_100(lc7001: LC7001Emulator) -> None:
+    """After a boot every zone reports Power false, PowerLevel 100.
+
+    The lamps stay as they are; RampRate is in flash and survives.
+    """
+    async with RawClient(lc7001) as client:
+        await _set_zone(client, 0, RampRate=20)
+    assert lc7001.zones[0].ramp_rate == 20
+    await lc7001.reboot()
+    async with RawClient(lc7001) as client:
+        reports = [
+            await client.request({"Service": "ReportZoneProperties", "ZID": zid})
+            for zid in sorted(lc7001.zones)
+        ]
+    states = [
+        (report["PropertyList"]["Power"], report["PropertyList"]["PowerLevel"])
+        for report in reports
+    ]
+    assert states == [(False, 100)] * 3
+    assert [(z.lamp_on, z.lamp_level) for z in lc7001.zones.values()] == [
+        (True, 75),
+        (False, 100),
+        (True, 100),
+    ]
+    assert lc7001.zones[0].ramp_rate == 20
+
+
+async def test_same_state_command_after_reboot_leaves_the_lamp_on(
+    lc7001: LC7001Emulator,
+) -> None:
+    """W2: off to a zone the hub believes off is dropped, yet Success.
+
+    No RF and no broadcast; the lamp stays on. On transmits and makes the
+    hub believe on; a later off really turns the lamp off.
+    """
+    await lc7001.reboot()
+    porch = lc7001.zones[2]
+    async with RawClient(lc7001) as client:
+        reply, frames = await _set_zone(client, 2, Power=False)
+        assert reply == {
+            "ID": reply["ID"],
+            "Service": "SetZoneProperties",
+            "Status": "Success",
+        }
+        assert frames == []
+        assert not lc7001.rf_log[-1].transmitted
+        assert porch.lamp_on and not porch.power
+
+        reply, frames = await _set_zone(client, 2, Power=True)
+        assert reply["Status"] == "Success"
+        assert frames == [_zone_changed(2, True, 100)]
+        assert lc7001.rf_log[-1].transmitted
+        assert porch.lamp_on and porch.power
+
+        reply, frames = await _set_zone(client, 2, Power=False)
+        assert frames == [_zone_changed(2, False, 100)]
+        assert not porch.lamp_on and not porch.power
+
+
+async def test_same_state_rules_of_a_dimmer(lc7001: LC7001Emulator) -> None:
+    """Both on at the same level: dropped. Both off at another level: stored.
+
+    RFM100_Tasks.c:2712-2749: on at the same level sends no RF and no
+    broadcast; off with a new level sends no RF but stores the level and
+    broadcasts it with Power false.
+    """
+    living = lc7001.zones[0]
+    async with RawClient(lc7001) as client:
+        reply, frames = await _set_zone(client, 0, Power=True, PowerLevel=75)
+        assert reply["Status"] == "Success"
+        assert frames == []
+        assert not lc7001.rf_log[-1].transmitted
+
+        _reply, frames = await _set_zone(client, 0, Power=False)
+        assert frames == [_zone_changed(0, False, 75)]
+        assert not living.lamp_on
+
+        _reply, frames = await _set_zone(client, 0, PowerLevel=40)
+        assert frames == [_zone_changed(0, False, 40)]
+        assert not lc7001.rf_log[-1].transmitted
+        assert not living.lamp_on and living.lamp_level == 75
+        report = await client.request({"Service": "ReportZoneProperties", "ZID": 0})
+    assert report["PropertyList"]["PowerLevel"] == 40
+    assert report["PropertyList"]["Power"] is False

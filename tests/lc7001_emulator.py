@@ -41,7 +41,7 @@ MAC: Final = "001122334455"
 SWITCH: Final = "Switch"
 DIMMER: Final = "Dimmer"
 
-# Zones.c InitializeZoneArray(): at boot every zone is off at level 100.
+# Zones.c:31-35 InitializeZoneArray(): at boot every zone is off at level 100.
 BOOT_POWER: Final = False
 BOOT_POWER_LEVEL: Final = 100
 # Socket_Task.c ~6400: HandleSetZoneProperties() resets RampRate to 50.
@@ -124,12 +124,16 @@ class EmulatedZone:
             self.lamp_level = self.power_level
 
     def property_list(self) -> dict[str, Any]:
-        """PropertyList of ReportZoneProperties (Socket_Task.c ~6686)."""
+        """PropertyList of ReportZoneProperties.
+
+        ALL_PROPERTIES_BITMASK is 0x37, "don't include ramp rate"
+        (Includes/defines.h:182-187), in BuildZonePropertiesObject's order
+        (Socket_Task.c:6686-6760). Power is the hub's belief (state).
+        """
         return {
             "Name": self.name,
             "DeviceType": self.device_type,
             "PowerLevel": self.power_level,
-            "RampRate": self.ramp_rate,
             "Power": self.power,
         }
 
@@ -421,9 +425,10 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
         if downtime:
             await asyncio.sleep(downtime)
         for zone in self.zones.values():
+            # Zones.c:31-35: state and level live in RAM only. Name, type and
+            # RampRate are in the flash record (typedefs.h:157-166): kept.
             zone.power = BOOT_POWER
             zone.power_level = BOOT_POWER_LEVEL
-            zone.ramp_rate = DEFAULT_RAMP_RATE
         self._boot()
         await self.go_online()
 
@@ -725,6 +730,11 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
         return zone
 
     def _handle_ReportZoneProperties(self, conn, request, reply):  # noqa: N802
+        """Socket_Task.c:6227-6283: ZID and PropertyList on success only.
+
+        An error reply has ID, Service, Status, ErrorText and ErrorCode
+        (BuildErrorResponse, Socket_Task.c:4885-4890): no ZID.
+        """
         zone = self._zone_or_error(request, reply)
         if zone is not None:
             reply["ZID"] = zone.zid
