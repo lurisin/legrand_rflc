@@ -189,6 +189,7 @@ class MockHub:
     async def disconnect(self) -> None:
         """What Connector.loop does when a session ends."""
         self._connected = False
+        self._authenticated = False
         self._reply_handlers.clear()
         await self.emit(self.EVENT_DISCONNECTED)
 

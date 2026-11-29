@@ -117,6 +117,7 @@ class _Switch(LightEntity):
     async def _on_authenticated(self, *_args: object) -> None:
         """Handle (re)authentication — refresh zone state from hub."""
         self._log_availability()
+        self.async_write_ha_state()
 
         # Re-query zone properties to catch changes during disconnection.
         result: asyncio.Future[None] = asyncio.get_running_loop().create_future()

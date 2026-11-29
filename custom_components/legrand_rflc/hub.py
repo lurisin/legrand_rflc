@@ -9,6 +9,8 @@
 #   reply handler if send() raises, and returns a cancel() callable;
 #   Connector.loop drops the pending reply handlers (ID:<n>, n >= 1) when a
 #   connection ends, without calling them, before EVENT_DISCONNECTED;
+#   Connector.loop resets the authenticated flag when a connection ends,
+#   without emitting EVENT_UNAUTHENTICATED;
 #   otherwise vendored as-is to resolve PyPI install failures
 
 """asyncio (aio) Legrand Adorne LC7001 Hub interface.
@@ -806,6 +808,8 @@ class Connector(Authenticator):
                             _logger.warning("asyncio.TimeoutError")
                         finally:
                             self._reader, self._writer = None, None
+                            # the next connection must authenticate again
+                            self._authenticated = False
                             self._drop_replies()
                             await self._emit(self.EVENT_DISCONNECTED)
                 except OSError as error:

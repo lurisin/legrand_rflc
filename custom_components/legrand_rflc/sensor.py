@@ -39,6 +39,23 @@ class _HubSensor(SensorEntity):
     def device_info(self) -> DeviceInfo:
         return DeviceInfo(identifiers={(DOMAIN, self._hub.host())})
 
+    async def async_added_to_hass(self) -> None:
+        # Write the state when availability changes: on (re)authentication
+        # too, or the sensors fed by minute broadcasts would stay
+        # unavailable until the next one.
+        hub = self._hub
+        hub.on(hub.EVENT_AUTHENTICATED, self._on_availability_changed)
+        hub.on(hub.EVENT_DISCONNECTED, self._on_availability_changed)
+
+    async def async_will_remove_from_hass(self) -> None:
+        hub = self._hub
+        for event in (hub.EVENT_AUTHENTICATED, hub.EVENT_DISCONNECTED):
+            with contextlib.suppress(ValueError):
+                hub.off(event, self._on_availability_changed)
+
+    async def _on_availability_changed(self, *_args: object) -> None:
+        self.async_write_ha_state()
+
 
 class _ZoneCountSensor(_HubSensor):
     """Number of zones configured on the hub."""
@@ -49,15 +66,16 @@ class _ZoneCountSensor(_HubSensor):
         super().__init__(hub, "zone_count", "Zone count")
 
     async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
         hub = self._hub
         # Subscribe to the Service-level event so we catch responses
         # to ListZones requests (sent by async_setup_entry and on reconnect).
         hub.on(hub.EVENT_LIST_ZONES, self._on_list_zones)
         hub.on(hub.EVENT_ZONE_ADDED, self._on_zone_changed)
         hub.on(hub.EVENT_ZONE_DELETED, self._on_zone_changed)
-        hub.on(hub.EVENT_DISCONNECTED, self._on_availability_changed)
 
     async def async_will_remove_from_hass(self) -> None:
+        await super().async_will_remove_from_hass()
         hub = self._hub
 
         with contextlib.suppress(ValueError):
@@ -66,11 +84,6 @@ class _ZoneCountSensor(_HubSensor):
             hub.off(hub.EVENT_ZONE_ADDED, self._on_zone_changed)
         with contextlib.suppress(ValueError):
             hub.off(hub.EVENT_ZONE_DELETED, self._on_zone_changed)
-        with contextlib.suppress(ValueError):
-            hub.off(hub.EVENT_DISCONNECTED, self._on_availability_changed)
-
-    async def _on_availability_changed(self, *_args: object) -> None:
-        self.async_write_ha_state()
 
     async def _on_zone_changed(self, *_args: object) -> None:
         # Zone added/deleted — request a fresh list. Response triggers
@@ -96,26 +109,22 @@ class _SystemPropertySensor(_HubSensor):
         self._prop_key = prop_key
 
     async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
         hub = self._hub
         # Subscribe to BOTH the response event and the broadcast event.
         # EVENT_REPORT_SYSTEM_PROPERTIES fires for responses to our request.
         # EVENT_SYSTEM_PROPERTIES_CHANGED fires for hub-initiated broadcasts.
         hub.on(hub.EVENT_REPORT_SYSTEM_PROPERTIES, self._on_properties)
         hub.on(hub.EVENT_SYSTEM_PROPERTIES_CHANGED, self._on_properties)
-        hub.on(hub.EVENT_DISCONNECTED, self._on_availability_changed)
 
     async def async_will_remove_from_hass(self) -> None:
+        await super().async_will_remove_from_hass()
         hub = self._hub
 
         with contextlib.suppress(ValueError):
             hub.off(hub.EVENT_REPORT_SYSTEM_PROPERTIES, self._on_properties)
         with contextlib.suppress(ValueError):
             hub.off(hub.EVENT_SYSTEM_PROPERTIES_CHANGED, self._on_properties)
-        with contextlib.suppress(ValueError):
-            hub.off(hub.EVENT_DISCONNECTED, self._on_availability_changed)
-
-    async def _on_availability_changed(self, *_args: object) -> None:
-        self.async_write_ha_state()
 
     async def _on_properties(self, message: Mapping) -> None:
         try:
@@ -196,20 +205,16 @@ class _BroadcastSensor(_HubSensor):
         self._prop_key = prop_key
 
     async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
         hub = self._hub
         hub.on(self._event, self._on_broadcast)
-        hub.on(hub.EVENT_DISCONNECTED, self._on_availability_changed)
 
     async def async_will_remove_from_hass(self) -> None:
+        await super().async_will_remove_from_hass()
         hub = self._hub
 
         with contextlib.suppress(ValueError):
             hub.off(self._event, self._on_broadcast)
-        with contextlib.suppress(ValueError):
-            hub.off(hub.EVENT_DISCONNECTED, self._on_availability_changed)
-
-    async def _on_availability_changed(self, *_args: object) -> None:
-        self.async_write_ha_state()
 
     async def _on_broadcast(self, message: Mapping) -> None:
         if self._prop_key in message:

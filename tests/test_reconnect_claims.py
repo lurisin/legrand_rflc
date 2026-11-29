@@ -465,11 +465,6 @@ async def _held_reconnect(
     return seen[0], later
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="F3: _authenticated is not reset, lights are available before auth",
-)
 async def test_f3_lights_unavailable_until_reauthenticated(
     hass: HomeAssistant, emulated_setup: EmulatedIntegration
 ) -> None:
@@ -509,11 +504,6 @@ async def test_f3_sensors_unavailable_until_reauthenticated(
     assert set(while_held.values()) == {STATE_UNAVAILABLE}
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="F3: broadcast sensors stay unavailable after re-authentication",
-)
 async def test_f3_sensors_available_again_after_reauthentication(
     hass: HomeAssistant, emulated_setup: EmulatedIntegration
 ) -> None:
@@ -548,11 +538,6 @@ async def test_f3_sensors_available_again_after_reauthentication(
 
 @pytest.mark.parametrize(
     "emulator_options", [{"key": bytes.fromhex(MOCK_KEY_HEX)}]
-)
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="F3: a command before re-authentication is swallowed by the hub",
 )
 async def test_f3_no_request_reaches_hub_before_reauthentication(
     hass: HomeAssistant, emulated: EmulatedIntegration
