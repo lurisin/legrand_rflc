@@ -380,20 +380,15 @@ async def test_reassert_runs_one_zone_at_a_time(
     assert sends[1][0] > confirmed[0]
 
 
-async def test_failed_reassert_is_reported(
+async def test_reassert_without_reply_but_shown_on_counts(
     hass: HomeAssistant,
     emulated_setup: EmulatedIntegration,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """No reply for the dimmer's re-assert: one attempt, listed as failed."""
+    """The dimmer's reply is lost, its Power true broadcast is not: done."""
     emulated = emulated_setup
     emulator = emulated.emulator
     await _first_session(emulated)
-    reconciler = _reconciler(emulated)
-    changes: list[reconcile_module.RestartInfo] = []
-    remove = reconciler.async_add_listener(
-        lambda: changes.append(reconciler.restart_info)
-    )
     emulator.drop_replies(
         lambda _conn, request: request.get("Service") == "SetZoneProperties"
         and request.get("ZID") == DIMMER_ON
@@ -402,6 +397,38 @@ async def test_failed_reassert_is_reported(
         emulated, lambda: emulator.reboot(internet=False)
     )
     await _wait_reconciled(emulated)
+
+    assert [z for z, _p in _set_zone_requests(emulated, connection)] == list(
+        ON_ZONES
+    )
+    info = _reconciler(emulated).restart_info
+    assert info.reasserted_zones == [emulated.entity_id(zid) for zid in ON_ZONES]
+    assert info.failed_reasserts == []
+    assert not any("re-assert failed" in m for m in _records(caplog, RECONCILE_LOGGER))
+
+
+async def test_failed_reassert_is_reported(
+    hass: HomeAssistant,
+    emulated_setup: EmulatedIntegration,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An error reply: one attempt, listed as failed; HA still shows on."""
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    await _first_session(emulated)
+    reconciler = _reconciler(emulated)
+    changes: list[reconcile_module.RestartInfo] = []
+    remove = reconciler.async_add_listener(
+        lambda: changes.append(reconciler.restart_info)
+    )
+    emulator.rf_broadcast_delay = 0.1  # keeps the first re-assert in flight
+    connection = await _reconnect_after(
+        emulated, lambda: emulator.reboot(internet=False)
+    )
+    await _wait_zones(emulated, {SWITCH_ON: REASSERTING, DIMMER_ON: QUEUED})
+    # The hub now rejects the dimmer's SetZoneProperties.
+    del emulator.zones[DIMMER_ON]
+    await _wait_reconciled(emulated)
     remove()
 
     assert [z for z, _p in _set_zone_requests(emulated, connection)] == list(
@@ -409,7 +436,7 @@ async def test_failed_reassert_is_reported(
     )
     hall, lounge = (emulated.entity_id(zid) for zid in ON_ZONES)
     assert _records(caplog, RECONCILE_LOGGER) == [
-        f"{lounge}: re-assert failed: no reply within 5.0 s",
+        f"{lounge}: re-assert failed: hub error: Zone ID {DIMMER_ON} doesn't exist.",
         "127.0.0.1: the hub restarted (tier R2) and forgot the zone states; "
         f"re-asserted: {hall}; failed: {lounge}",
     ]
@@ -418,7 +445,7 @@ async def test_failed_reassert_is_reported(
     # The listener saw the verdict, then the re-assert result.
     assert changes[0].verdict == reboot.REBOOTED
     assert changes[-1].failed_reasserts == [lounge]
-    # HA keeps showing it on: the lamp is on, whatever the hub believes.
+    # The lamp is still on, whatever the hub believes.
     assert emulated.state(DIMMER_ON) == STATE_ON
 
 

@@ -184,6 +184,16 @@ class _Session:
     failed: list[str] = field(default_factory=list)
 
 
+def _shown_on(future: asyncio.Future[bool]) -> bool:
+    """True if future (from expect_power_on) says the hub showed the zone on."""
+    return (
+        future.done()
+        and not future.cancelled()
+        and future.exception() is None
+        and future.result()
+    )
+
+
 class Reconciler:
     """Refresh the light zones after authentication; handle hub restarts."""
 
@@ -744,6 +754,12 @@ class Reconciler:
                 message = await asyncio.wait_for(reply, COMMAND_TIMEOUT)
             except TimeoutError:
                 done = True
+                if _shown_on(confirmation):
+                    # The hub showed the zone on: it believes it on again.
+                    _LOGGER.debug(
+                        "%s: re-assert confirmed without a reply", entity.entity_id
+                    )
+                    return None
                 return f"no reply within {COMMAND_TIMEOUT} s"
             if error := hub.StatusError(message):
                 done = True
