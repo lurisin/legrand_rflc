@@ -575,3 +575,81 @@ async def test_first_system_time_is_set_once_per_boot(
         assert lc7001.sync()
         later = await first_system_time(client)
     assert later > seen[-1]
+
+
+# ---- Memory counters and the shared Seqno ----
+
+
+async def _broadcast_and_read(
+    client: RawClient, broadcast: Callable[[], Any], service: str | None
+) -> dict[str, Any]:
+    """Run one broadcast of the emulator; return the frame the client read."""
+    count = len(client.frames)
+    sent = await broadcast()
+    return await client.wait(
+        lambda: next((f for f in client.frames[count:] if f == sent), None),
+        f"{service} frame",
+    )
+
+
+async def test_memory_counters_grow_and_restart_at_boot(
+    lc7001: LC7001Emulator,
+) -> None:
+    """Malloc_Count:/Free_Count: only grow within a boot; 0 again at boot."""
+    async with RawClient(lc7001) as client:
+        first = await _broadcast_and_read(
+            client, lc7001.broadcast_memory, "BroadcastMemory"
+        )
+        await client.request({"Service": "ListZones"})
+        second = await _broadcast_and_read(
+            client, lc7001.broadcast_memory, "BroadcastMemory"
+        )
+    for key in ("Malloc_Count:", "Free_Count:"):
+        assert second[key] > first[key] > 0
+
+    # A long uptime, then a reboot: both start again from 0.
+    lc7001.malloc_count = lc7001.free_count = 10**9
+    await lc7001.reboot()
+    async with RawClient(lc7001) as client:
+        after = await _broadcast_and_read(
+            client, lc7001.broadcast_memory, "BroadcastMemory"
+        )
+    for key in ("Malloc_Count:", "Free_Count:"):
+        assert 0 < after[key] < 10_000
+
+
+async def test_memory_counters_are_32_bit(lc7001: LC7001Emulator) -> None:
+    """The counters are unsigned 32-bit: past 2**32 - 1 they wrap to 0."""
+    lc7001.malloc_count = lc7001.free_count = 2**32 - 1
+    async with RawClient(lc7001) as client:
+        frame = await _broadcast_and_read(
+            client, lc7001.broadcast_memory, "BroadcastMemory"
+        )
+    for key in ("Malloc_Count:", "Free_Count:"):
+        assert 0 <= frame[key] < 10_000
+
+
+async def test_seqno_is_one_global_wrapping_counter(lc7001: LC7001Emulator) -> None:
+    """Debug, memory and diagnostics frames share one uint16 Seqno.
+
+    It advances without a client too, and 65535 is followed by 0.
+    """
+    lc7001.msg_seqno = 0xFFFF - 1
+    async with RawClient(lc7001) as client:
+        frames = [
+            await _broadcast_and_read(client, lc7001.broadcast_memory, "memory"),
+            await _broadcast_and_read(
+                client, lc7001.broadcast_diagnostics, "diagnostics"
+            ),
+            await _broadcast_and_read(
+                client, lambda: lc7001.broadcast_debug(3), "debug"
+            ),
+        ]
+        assert [frame["Seqno"] for frame in frames] == [0xFFFF, 0, 1]
+        pings = [f for f in client.frames if f.get("Service") == "ping"]
+        assert pings and all("Seqno" not in ping for ping in pings)
+    await lc7001.wait_for(lambda: lc7001.current is None, what="client closed")
+    await lc7001.minute()  # nobody connected: two numbers are used anyway
+    async with RawClient(lc7001) as client:
+        frame = await _broadcast_and_read(client, lc7001.broadcast_memory, "memory")
+    assert frame["Seqno"] == 4

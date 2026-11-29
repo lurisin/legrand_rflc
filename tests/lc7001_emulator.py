@@ -55,6 +55,12 @@ DEFAULT_SYSTEM_TIME: Final = 1429810320
 # a clock that was set; a seeded clock stays below it.
 VALID_TIME_MIN: Final = 1575158400
 
+# Includes/globals.h:352: msgSequenceNum is an unsigned short.
+SEQNO_MASK: Final = 0xFFFF
+# Sources/jansson/memory.c:23-24: malloc_count/free_count are 32-bit
+# unsigned longs on this MCU.
+COUNTER_MASK: Final = 0xFFFFFFFF
+
 # Includes/typedefs.h ~85-92. The firmware sends these with sizeof(), so the
 # NUL terminator goes on the wire too (Socket_Task.c ~2787, ~3028, ~3034).
 GREETING: Final = b"Hello V1 \x00"
@@ -288,9 +294,12 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
         self.synced = False  # systemTimeValid
         # Includes/globals.h:373-374, RAM only: 0 until the first sync.
         self.first_system_time = 0
-        # Event_Task.c ~191/303/486: one sequence for the debug, memory and
-        # diagnostics broadcasts, a static counter that starts again at boot.
+        # Event_Task.c:191/303/486: one sequence for the debug, memory and
+        # diagnostics broadcasts; a RAM global, so 0 again at boot, and it
+        # wraps (see _next_seqno).
         self.msg_seqno = 0
+        # Malloc_Count:/Free_Count: count every jansson allocation and free
+        # (memory.c:76, :116): 0 at boot, then they only grow (mod 2**32).
         self.malloc_count = 0
         self.free_count = 0
         self.free_memory_low_water = self.free_memory
@@ -622,7 +631,18 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
         return True
 
     async def _send_message(self, conn: _Connection, message: Mapping) -> bool:
+        self._allocate()
         return await self._write(conn, _frame(message))
+
+    def _allocate(self, count: int = 1) -> None:
+        """Every JSON object built or parsed is allocated and freed."""
+        self.malloc_count = (self.malloc_count + count) & COUNTER_MASK
+        self.free_count = (self.free_count + count) & COUNTER_MASK
+
+    def _next_seqno(self) -> int:
+        """(int) ++msgSequenceNum: 65535 is followed by 0."""
+        self.msg_seqno = (self.msg_seqno + 1) & SEQNO_MASK
+        return self.msg_seqno
 
     async def _tick(self) -> None:
         while True:
@@ -643,8 +663,7 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
     async def _process(self, conn: _Connection, request: dict[str, Any]) -> None:
         # Socket_Task.c ~5462 ProcessJsonPacket(): ID, then Service, then the
         # handler's fields, then Status Success unless an error was set.
-        self.malloc_count += 1
-        self.free_count += 1
+        self._allocate()
         if "ID" not in request:
             reply: dict[str, Any] = {"ID": 0}
             self._error(reply, "No 'ID' field.", 1)
@@ -960,8 +979,13 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
         )
 
     def memory_message(self, **overrides: Any) -> dict[str, Any]:
-        """Event_Task.c ~265 broadcastMemoryUse()."""
-        self.msg_seqno += 1
+        """Event_Task.c:265-306 broadcastMemoryUse().
+
+        The frame is built (and its Seqno taken) whether or not a client is
+        connected.
+        """
+        self._allocate()
+        seqno = self._next_seqno()
         message: dict[str, Any] = {
             "ID": 0,
             "Service": "BroadcastMemory",
@@ -976,7 +1000,7 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
             "PeakRamUsage:": 200000,
             "CurrentTime": self.current_time(),
             "uSec": 0,
-            "Seqno": self.msg_seqno,
+            "Seqno": seqno,
             "Status": "Success",
         }
         message.update(overrides)
@@ -988,7 +1012,8 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
         It takes the next Seqno too (~486), so a minute tick advances the
         shared sequence by two.
         """
-        self.msg_seqno += 1
+        self._allocate()
+        seqno = self._next_seqno()
         message: dict[str, Any] = {
             "ID": 0,
             "Service": "BroadcastDiagnostics",
@@ -1004,7 +1029,7 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
             "task_heartbeat_bitmask:": 0,
             "CurrentTime": self.current_time(),
             "uSec": 0,
-            "Seqno": self.msg_seqno,
+            "Seqno": seqno,
             "Status": "Success",
         }
         message.update(overrides)
@@ -1018,14 +1043,15 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
         if service:
             context += f" {service}"
         self.debug_count += 1
-        self.msg_seqno += 1
+        self._allocate()
+        seqno = self._next_seqno()
         return {
             "ID": 0,
             "Context": context,
             "DebugStr": data or "null-string",
             "CurrentTime": self.current_time(),
             "uSec": 0,
-            "Seqno": self.msg_seqno,
+            "Seqno": seqno,
             "Number": number,
         }
 
