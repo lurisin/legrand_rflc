@@ -9,12 +9,21 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime, timedelta
 from typing import Any
+from unittest.mock import patch
 
 import pytest
-from homeassistant.core import HomeAssistant
+from homeassistant.components.sensor import SensorDeviceClass
+from homeassistant.const import ATTR_DEVICE_CLASS, STATE_UNKNOWN, EntityCategory
+from homeassistant.core import HomeAssistant, State
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
+from homeassistant.util import dt as dt_util
 
 from custom_components.legrand_rflc import reboot
+from custom_components.legrand_rflc import reconcile as reconcile_module
+from custom_components.legrand_rflc.const import DOMAIN
 
 from .conftest import EmulatedIntegration
 from .lc7001_emulator import (
@@ -33,8 +42,10 @@ from .test_reboot_reconcile import (
     LEVEL,
     ON_ZONES,
     RECONCILE_LOGGER,
+    SHORT_CAP,
     SWITCH_ON,
     ZONE_OFF,
+    _outage,
     _first_session,
     _reconciler,
     _reconnect_after,
@@ -236,3 +247,167 @@ async def test_other_debug_frames_are_debug_only(
     assert (info.verdict, info.tier) == (reboot.NOT_REBOOTED, reboot.TIER_FIRST_SYNC)
     assert _set_zone_requests(emulated, connection) == []
     assert _records(caplog, RECONCILE_LOGGER) == []
+
+
+# ---- the "Last restart" sensor ----
+
+LAST_RESTART_ID = f"{HOST}:sensor:last_restart"
+
+
+def _last_restart(hass: HomeAssistant) -> State:
+    entity_id = er.async_get(hass).async_get_entity_id(
+        "sensor", DOMAIN, LAST_RESTART_ID
+    )
+    assert entity_id is not None
+    state = hass.states.get(entity_id)
+    assert state is not None
+    return state
+
+
+def _attributes(state: State) -> dict[str, Any]:
+    keys = ("verdict", "tier", "detected_at", "reasserted_zones", "failed_reasserts")
+    return {key: state.attributes[key] for key in keys}
+
+
+def _from_timestamp(seconds: int) -> str:
+    return datetime.fromtimestamp(seconds, UTC).isoformat()
+
+
+NO_VERDICT = {
+    "verdict": None,
+    "tier": None,
+    "detected_at": None,
+    "reasserted_zones": [],
+    "failed_reasserts": [],
+}
+
+
+async def test_last_restart_sensor_entity(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """A diagnostic timestamp sensor on the hub device."""
+    registry = er.async_get(hass)
+    entity_id = registry.async_get_entity_id("sensor", DOMAIN, LAST_RESTART_ID)
+    assert entity_id == "sensor.whole_house_lighting_controller_last_restart"
+    entry = registry.async_get(entity_id)
+    assert entry.entity_category is EntityCategory.DIAGNOSTIC
+    assert entry.translation_key == "last_restart"
+    assert entry.original_device_class == SensorDeviceClass.TIMESTAMP
+    device = dr.async_get(hass).async_get(entry.device_id)
+    assert device.identifiers == {(DOMAIN, HOST)}
+    state = _last_restart(hass)
+    assert state.attributes[ATTR_DEVICE_CLASS] == SensorDeviceClass.TIMESTAMP
+    assert state.attributes["friendly_name"] == (
+        "Whole House Lighting Controller Last restart"
+    )
+
+
+async def test_last_restart_sensor_from_the_first_sync(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """A synced clock: unknown until the first BroadcastDiagnostics.
+
+    Then firstSystemTime, the boot's first time sync, in UTC.
+    """
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    state = _last_restart(hass)
+    assert state.state == STATE_UNKNOWN
+    assert _attributes(state) == NO_VERDICT
+
+    await emulator.minute()
+    expected = _from_timestamp(emulator.first_system_time)
+    await emulated.wait_until(
+        lambda: _last_restart(hass).state == expected, what="first sync shown"
+    )
+    assert _attributes(_last_restart(hass)) == NO_VERDICT
+
+
+@pytest.mark.parametrize(
+    "emulator_options", [{"internet": False, "effective_time_zone": -10800}]
+)
+async def test_last_restart_sensor_from_the_seeded_clock(
+    hass: HomeAssistant, emulated: EmulatedIntegration
+) -> None:
+    """No time sync since the boot: the uptime that the seeded clock gives.
+
+    CurrentTime is 1429810320 + uptime - EffectiveTimeZone; the estimate is
+    HA's now minus that uptime. A large uptime, so that "now" is not right.
+    """
+    emulator = emulated.emulator
+    emulator.advance(1800)
+    await emulated.async_setup()
+    await emulated.wait_until(
+        lambda: _last_restart(hass).state != STATE_UNKNOWN, what="estimate shown"
+    )
+
+    shown = dt_util.parse_datetime(_last_restart(hass).state)
+    expected = dt_util.utcnow() - timedelta(seconds=emulator.uptime())
+    assert abs((shown - expected).total_seconds()) < 2
+    assert emulator.uptime() > 1800
+    assert _attributes(_last_restart(hass)) == NO_VERDICT
+
+
+async def test_last_restart_sensor_after_a_restart(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """The new boot's first sync, the verdict and the re-asserted zones."""
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    await _first_session(emulated)
+    before = _from_timestamp(emulator.first_system_time)
+    await emulated.wait_until(lambda: _last_restart(hass).state == before)
+
+    await _reconnect_after(emulated, emulator.reboot)
+    await emulated.wait_until(
+        lambda: _last_restart(hass).state == before, what="old boot still shown"
+    )
+    await emulator.minute()
+    await _wait_reconciled(emulated)
+
+    state = _last_restart(hass)
+    assert state.state == _from_timestamp(emulator.first_system_time)
+    assert state.state != before
+    attributes = _attributes(state)
+    detected_at = dt_util.parse_datetime(attributes.pop("detected_at"))
+    assert abs((dt_util.utcnow() - detected_at).total_seconds()) < 5
+    assert attributes == {
+        "verdict": reboot.REBOOTED,
+        "tier": reboot.TIER_FIRST_SYNC,
+        "reasserted_zones": [emulated.entity_id(zid) for zid in ON_ZONES],
+        "failed_reasserts": [],
+    }
+
+
+async def test_last_restart_sensor_unknown_at_the_cap(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """Undecided at the cap: unknown, until this session shows its boot.
+
+    The reconciled session is trusted: its first diagnostics give the
+    boot's first sync again, and the late verdict says no restart happened.
+    """
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    await _first_session(emulated)
+    first_sync = _from_timestamp(emulator.first_system_time)
+    with patch.object(reconcile_module, "VERDICT_CAP", SHORT_CAP):
+        await _outage(emulated)
+        await _wait_reconciled(emulated)
+
+    state = _last_restart(hass)
+    assert state.state == STATE_UNKNOWN
+    assert state.attributes["verdict"] == reboot.UNKNOWN
+    assert state.attributes["tier"] is None
+    assert state.attributes["detected_at"] is not None
+    assert state.attributes["reasserted_zones"] == []
+
+    await emulator.minute()
+    await emulated.wait_until(
+        lambda: _last_restart(hass).state == first_sync, what="boot shown again"
+    )
+    late = _last_restart(hass).attributes
+    assert (late["verdict"], late["tier"]) == (
+        reboot.NOT_REBOOTED,
+        reboot.TIER_FIRST_SYNC,
+    )

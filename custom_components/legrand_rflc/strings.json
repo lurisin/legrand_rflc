@@ -80,6 +80,9 @@
             },
             "auth_exempt": {
                 "name": "Password exempt"
+            },
+            "last_restart": {
+                "name": "Last restart"
             }
         }
     },

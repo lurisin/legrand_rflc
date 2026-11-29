@@ -5,15 +5,17 @@ from __future__ import annotations
 import contextlib
 import logging
 from collections.abc import Mapping
+from datetime import datetime
 from typing import Any, Final
 
-from homeassistant.components.sensor import SensorEntity
+from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
 from homeassistant.const import EntityCategory
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity import DeviceInfo
 
 from .const import DOMAIN, LegrandRFLCConfigEntry
 from .hub import Hub
+from .reconcile import Reconciler
 
 _LOGGER: Final = logging.getLogger(__name__)
 
@@ -274,6 +276,52 @@ class _AuthExemptSensor(_BroadcastSensor):
         )
 
 
+class _LastRestartSensor(_HubSensor):
+    """When the hub's current boot started, and the last reconnection verdict.
+
+    The value is the Reconciler's estimate of the boot (reboot.boot_estimate):
+    from the seeded clock while the hub has not synced, else from
+    firstSystemTime (the boot's first time sync). Unknown until one of them
+    has been seen, and after a restart until the new boot's first
+    BroadcastDiagnostics when the hub synced at once.
+    """
+
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
+    _attr_icon = "mdi:restart"
+
+    def __init__(self, hub: Hub, reconciler: Reconciler) -> None:
+        super().__init__(hub, "last_restart", "Last restart")
+        self._reconciler = reconciler
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self.async_on_remove(
+            self._reconciler.async_add_listener(self._on_restart_info)
+        )
+
+    @callback
+    def _on_restart_info(self) -> None:
+        # Called in the hub's frame reader: write, never wait.
+        self.async_write_ha_state()
+
+    @property
+    def native_value(self) -> datetime | None:
+        return self._reconciler.restart_info.boot_estimate
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        info = self._reconciler.restart_info
+        return {
+            "verdict": info.verdict,
+            "tier": info.tier,
+            "detected_at": (
+                None if info.detected_at is None else info.detected_at.isoformat()
+            ),
+            "reasserted_zones": info.reasserted_zones,
+            "failed_reasserts": info.failed_reasserts,
+        }
+
+
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: LegrandRFLCConfigEntry,
@@ -281,6 +329,7 @@ async def async_setup_entry(
 ) -> None:
     """Set up the Legrand RFLC sensor platform."""
     hub = entry.runtime_data.hub
+    reconciler = entry.runtime_data.reconciler
 
     entities: list[SensorEntity] = [
         _ZoneCountSensor(hub),
@@ -292,6 +341,7 @@ async def async_setup_entry(
         _FreeMemorySensor(hub),
         _ConnectedClientsSensor(hub),
         _AuthExemptSensor(hub),
+        _LastRestartSensor(hub, reconciler),
     ]
     async_add_entities(entities, False)
 
