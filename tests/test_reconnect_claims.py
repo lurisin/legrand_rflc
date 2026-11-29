@@ -19,6 +19,7 @@ send that signal there instead.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from typing import Any
 
@@ -33,13 +34,19 @@ from homeassistant.const import (
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 
+from custom_components.legrand_rflc.const import DOMAIN
 from custom_components.legrand_rflc.hub import Hub
 
 from .conftest import (
+    EMULATED_HOST,
+    HUB_LOOP_TIMEOUT,
+    HUB_READ_TIMEOUT,
     REFRESH_WAIT,
     SCALED_COMMAND_TIMEOUT,
     EmulatedIntegration,
+    pending_reply_handlers,
 )
+from .lc7001_emulator import LC7001Emulator
 
 HUB_LOGGER = "custom_components.legrand_rflc.hub"
 REFRESH_TIMEOUT_LOG = "timeout refreshing state"
@@ -278,3 +285,167 @@ async def test_f1_first_connection_is_not_affected(
     await _call_light(hass, SERVICE_TURN_OFF, emulated.entity_id(0))
     assert _now() - start < SCALED_COMMAND_TIMEOUT
     await emulated.wait_states({0: STATE_OFF})
+
+
+# ---- F2: one-shot reply handlers and the ZID ----
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="F2: a command while disconnected waits COMMAND_TIMEOUT",
+)
+async def test_f2_command_while_disconnected_fails_at_once(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """A command that cannot be sent fails at once with a translated error.
+
+    HA skips unavailable entities in service calls, so this calls the
+    entity directly: it is the case of a call that passed the availability
+    check (or waited for PARALLEL_UPDATES) just before the connection dropped.
+
+    a574b66: _Sender.send() only logs a warning, then the command waits the
+    whole COMMAND_TIMEOUT and raises command_timeout.
+    """
+    async with emulated_setup.emulator.offline():
+        await emulated_setup.wait_states(UNAVAILABLE)
+        entity = emulated_setup.entity(1)
+        start = _now()
+        with pytest.raises(HomeAssistantError) as error:
+            await entity.async_turn_on()
+        elapsed = _now() - start
+    assert elapsed < SCALED_COMMAND_TIMEOUT / 2, f"failed after {elapsed:.3f} s"
+    assert error.value.translation_domain == DOMAIN
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="F2: handle_send while disconnected leaves a handler on the next ID",
+)
+async def test_f2_command_while_disconnected_leaves_no_reply_handler(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """No reply handler stays behind for a request that was never sent.
+
+    a574b66: one handler is left on ID:<last ID + 1>; it would receive the
+    reply to the next request sent after the reconnection.
+    """
+    hub = emulated_setup.hub
+    async with emulated_setup.emulator.offline():
+        await emulated_setup.wait_states(UNAVAILABLE)
+        with pytest.raises(HomeAssistantError):
+            await emulated_setup.entity(1).async_turn_on()
+        assert pending_reply_handlers(hub) == []
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="F2: a handler stacked while disconnected gets another zone's reply",
+)
+async def test_f2_reply_handler_receives_only_its_own_reply(
+    lc7001: LC7001Emulator,
+) -> None:
+    """At Hub level: the reply for zone 1 never reaches zone 0's handler.
+
+    a574b66: handle_send(report zone 0) while disconnected registers on
+    ID:1 and sends nothing; after the reconnection report zone 1 is sent with
+    ID 1, and both handlers receive zone 1's reply. In the integration this
+    path is reachable only by a call that is not a refresh (see
+    test_f2_command_while_disconnected_is_never_confirmed_by_another_reply).
+    """
+    hub = Hub(
+        EMULATED_HOST,
+        port=lc7001.port,
+        read_timeout=HUB_READ_TIMEOUT,
+        loop_timeout=HUB_LOOP_TIMEOUT,
+    )
+    authenticated = asyncio.Event()
+
+    async def on_authenticated(*_args: object) -> None:
+        authenticated.set()
+
+    hub.on(hub.EVENT_AUTHENTICATED, on_authenticated)
+    received: dict[int, list[dict]] = {0: [], 1: []}
+
+    def handler(zid: int) -> Any:
+        async def handle(message: dict) -> None:
+            received[zid].append(message)
+
+        return handle
+
+    await lc7001.go_offline()
+    task = asyncio.create_task(hub.loop())
+    try:
+        # A fix may refuse to queue a request while disconnected.
+        with contextlib.suppress(Exception):
+            await hub.handle_send(handler(0), hub.compose_report_zone_properties(0))
+        await lc7001.go_online()
+        await asyncio.wait_for(authenticated.wait(), 2.0)
+        await hub.handle_send(handler(1), hub.compose_report_zone_properties(1))
+        await lc7001.wait_for(lambda: received[1], what="reply for zone 1")
+        assert [message.get("ZID") for message in received[0]] in ([], [0])
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+
+async def test_f2_command_while_disconnected_is_never_confirmed_by_another_reply(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """A command is reported as done only if the hub received it.
+
+    Guard for the fix. On a574b66 the stale handler of a command sent while
+    disconnected sits on the ID of the first request after the
+    reconnection (the sensor's ReportSystemProperties), but F1 keeps that
+    reply unread until the command has timed out, so this passes. Once the
+    refresh no longer blocks the reader, the stale handler would take that
+    reply as the command's Success unless F2 is fixed too.
+    """
+    emulator = emulated_setup.emulator
+    async with emulator.offline():
+        await emulated_setup.wait_states(UNAVAILABLE)
+        command = asyncio.create_task(emulated_setup.entity(2).async_turn_off())
+        await asyncio.sleep(0)
+    try:
+        await command
+    except HomeAssistantError:
+        return
+    assert emulator.requests("SetZoneProperties", zid=2), (
+        "the command was confirmed but the hub never received it"
+    )
+
+
+async def test_f2_disconnect_during_refresh_applies_each_reply_to_its_zone(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """A drop in the middle of the refresh mixes up no zones.
+
+    The connection drops after the first refresh request (the other
+    replies are held, so the refresh is incomplete) and the Hub reconnects.
+    Every zone must end with its own zone's state. Passes on a574b66: the
+    refresh handlers are only registered while connected, and the
+    _emit_id catch-up flushes the handlers of the dead connection.
+    """
+    emulator = emulated_setup.emulator
+    await emulator.minute()
+    next_connection = len(emulator.connections) + 1
+    held = emulator.hold_replies(
+        lambda conn, request: conn == next_connection
+        and request.get("Service") == "ReportZoneProperties"
+        and request.get("ZID") != 0
+    )
+    conn, _t_auth = await _reconnect(emulated_setup, OUTAGE_CHANGES)
+    assert conn.number == next_connection
+    await emulator.wait_request("ReportZoneProperties", connection=conn.number)
+    await emulator.drop(conn.number)
+    held.active = False
+
+    again = await emulator.wait_authenticated(conn.number + 1, timeout=SLOW)
+    await emulator.wait_request(
+        "ReportZoneProperties", connection=again.number, count=3, timeout=SLOW
+    )
+    await emulator.minute()
+    await emulated_setup.wait_states(AFTER_OUTAGE, SLOW)
