@@ -1178,6 +1178,38 @@ async def test_drop_during_a_hold_keeps_the_baseline(
     assert new.first_system_time == emulator.first_system_time != first_sync
 
 
+async def test_drop_during_a_reassert_keeps_the_baseline(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """A "rebooted" session is not trusted until its re-asserts finish.
+
+    It drops with the switch's re-assert in flight and the dimmer's queued:
+    the next session is still compared with the last trusted one, decides
+    "rebooted" again and re-asserts the dimmer, which is never shown off.
+    """
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    baseline = await _first_session(emulated)
+    log = StateLog(hass, emulated)
+    emulator.rf_broadcast_delay = 0.1  # keeps the first re-assert in flight
+    with patch.object(reconcile_module, "VERDICT_CAP", SHORT_CAP):
+        await _reconnect_after(emulated, lambda: emulator.reboot(internet=False))
+        await _wait_zones(emulated, {SWITCH_ON: REASSERTING, DIMMER_ON: QUEUED})
+        # Verdict "rebooted", re-asserts unfinished: not reconciled yet.
+        assert _reconciler(emulated)._baseline is baseline  # noqa: SLF001
+        emulator.rf_broadcast_delay = 0
+        connection = await _reconnect_after(emulated, emulator.drop)
+        await _wait_reconciled(emulated)
+
+    info = _reconciler(emulated).restart_info
+    assert info.verdict == reboot.REBOOTED
+    assert _reconciler(emulated)._baseline is not baseline  # noqa: SLF001
+    assert DIMMER_ON in [z for z, _p in _set_zone_requests(emulated, connection)]
+    for zid in ON_ZONES:
+        assert STATE_OFF not in log.states(zid), log.states(zid)
+    assert emulator.zones[DIMMER_ON].power
+
+
 async def test_unload_during_a_hold_schedules_nothing(
     hass: HomeAssistant, emulated_setup: EmulatedIntegration
 ) -> None:
