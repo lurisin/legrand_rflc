@@ -289,6 +289,26 @@ async def test_command_in_flight_fails_when_the_connection_drops(
     assert pending_reply_handlers(hub) == []
 
 
+async def test_command_on_a_socket_error_fails_not_connected(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """Any OSError the socket stored, not only a reset, is not_connected.
+
+    After a failed recv asyncio stores the error in the reader, and
+    StreamWriter.drain() raises it: EHOSTUNREACH is not a ConnectionError.
+    """
+    hub = emulated_setup.hub
+    hub._reader.set_exception(  # noqa: SLF001
+        OSError(errno.EHOSTUNREACH, "No route to host")
+    )
+    with pytest.raises(HomeAssistantError) as error:
+        await emulated_setup.entity(2).async_turn_off()
+
+    assert error.value.translation_key == "not_connected"
+    await emulated_setup.wait_hub_event("authenticated", 2, 3.0)
+    assert _reply_handlers(hub) == []
+
+
 # ---- reconcile.py ----
 
 
@@ -398,6 +418,53 @@ async def test_disconnect_cancels_the_refresh(
     assert len(
         emulator.requests("ReportZoneProperties", connection=conn.number, zid=1)
     ) == 1
+
+
+async def test_refresh_ends_quietly_on_a_socket_error(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """A send that fails with any OSError ends the refresh, not with it.
+
+    The failure is not logged anywhere (a background task's exception
+    is only reported when the task is collected), so look at the task.
+    """
+    entry = emulated_setup.entry
+    hub = emulated_setup.hub
+    tasks: list[asyncio.Task] = []
+    create = entry.async_create_background_task
+
+    def recording_create(*args: Any, **kwargs: Any) -> asyncio.Task:
+        task = create(*args, **kwargs)
+        tasks.append(task)
+        return task
+
+    send = hub.send
+    armed = True
+
+    async def failing_send(message: dict) -> None:
+        nonlocal armed
+        if armed and message.get("Service") == "ReportZoneProperties":
+            armed = False
+            hub._reader.set_exception(  # noqa: SLF001
+                TimeoutError(errno.ETIMEDOUT, "Connection timed out")
+            )
+        await send(message)
+
+    with (
+        patch.object(entry, "async_create_background_task", recording_create),
+        patch.object(hub, "send", failing_send),
+    ):
+        await emulated_setup.emulator.drop()
+        # The refresh of the second connection fails; the third refreshes.
+        await emulated_setup.wait_hub_event("authenticated", 3, 3.0)
+        await emulated_setup.wait_zones_loaded()
+        done, _pending = await asyncio.wait(tasks, timeout=2.0)
+
+    assert not armed
+    assert len(tasks) == 2
+    assert done == set(tasks)
+    for task in tasks:
+        assert task.cancelled() or task.exception() is None, task
 
 
 async def test_unload_schedules_no_refresh(

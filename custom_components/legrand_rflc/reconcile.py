@@ -150,6 +150,7 @@ class Reconciler:
                     missing,
                     2 * REFRESH_RETRY,
                 )
-        except ConnectionError as err:  # NotConnectedError or a lost write
-            # The disconnect handler cancels the refresh; nothing to log.
+        except OSError as err:  # NotConnectedError, or what the socket stored
+            # The connection is ending, and with it the refresh (the
+            # disconnect handler cancels it): nothing to log.
             _LOGGER.debug("%s: refresh ended: %s", host, err)

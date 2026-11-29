@@ -194,7 +194,7 @@ class _Switch(LightEntity):
 
         try:
             cancel = await hub.handle_send(handle, message)
-        except ConnectionError as err:  # NotConnectedError or a lost write
+        except OSError as err:  # NotConnectedError, or what the socket stored
             raise self._not_connected() from err
         self._commands.add(result)
         try:
