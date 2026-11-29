@@ -1251,6 +1251,250 @@ async def test_echo_without_power_does_not_end_a_hold(
     ]
 
 
+# ---- a command while the zone's report is on the way ----
+#
+# The hub answers one request at a time, in order (Sources/Socket_Task.c:
+# 3258-3303): a report asked for before a command shows the hub before it,
+# and arrives before the command's own broadcast.
+
+
+def _shown(log: StateLog, zid: int) -> list[str]:
+    """The states shown for zid after the drop, repeats folded."""
+    shown: list[str] = []
+    for state in log.states(zid):
+        if state != STATE_UNAVAILABLE and (not shown or shown[-1] != state):
+            shown.append(state)
+    return shown
+
+
+def _report_before_command(emulated: EmulatedIntegration, zid: int) -> Any:
+    """Hold zid's report on the next connection until its first command.
+
+    It is released just before that SetZoneProperties is written: the
+    order of a report asked for before the command.
+    """
+    emulator = emulated.emulator
+    number = len(emulator.connections) + 1
+    rule = emulator.hold_replies(
+        lambda conn, request: conn == number
+        and request.get("Service") == "ReportZoneProperties"
+        and request.get("ZID") == zid
+    )
+    hub = emulated.hub
+    send = hub.send
+
+    async def send_releasing(message: dict) -> None:
+        if (
+            rule.active
+            and message.get("Service") == "SetZoneProperties"
+            and message.get("ZID") == zid
+        ):
+            await emulator.release_replies(rule)
+        await send(message)
+
+    return patch.object(hub, "send", send_releasing)
+
+
+@pytest.mark.parametrize(
+    "emulator_options",
+    [{"broadcast_before_reply": True}, {"broadcast_before_reply": False}],
+    ids=["broadcast-first", "reply-first"],
+)
+@pytest.mark.parametrize("case", ["switch-on", "dimmer-on", "switch-off"])
+async def test_command_during_the_refresh_after_a_reboot(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration, case: str
+) -> None:
+    """The boot-default report asked for before the command is not shown."""
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    await _first_session(emulated)
+    log = StateLog(hass, emulated)
+    emulator.reply_delay = 0.01  # the reports are still on the way
+    await _reconnect_after(emulated, lambda: emulator.reboot(internet=False))
+    zid = DIMMER_ON if case == "dimmer-on" else SWITCH_ON
+    entity_id = emulated.entity_id(zid)
+    if case == "switch-on":
+        await _call_light(hass, SERVICE_TURN_ON, entity_id)
+    elif case == "dimmer-on":
+        await _call_light(hass, SERVICE_TURN_ON, entity_id, brightness=255)
+    else:
+        await _call_light(hass, SERVICE_TURN_OFF, entity_id)
+    emulator.reply_delay = 0.0
+    await _wait_reconciled(emulated)
+    lamp = emulator.zones[zid]
+    if case == "switch-off":
+        await emulated.wait_states({zid: STATE_OFF})
+        await asyncio.sleep(0.1)
+        assert _shown(log, zid) == [STATE_ON, STATE_OFF]
+        assert not lamp.lamp_on and not lamp.power
+    else:
+        await asyncio.sleep(0.1)
+        assert _shown(log, zid) == [STATE_ON]
+        assert lamp.lamp_on and lamp.power
+        if case == "dimmer-on":
+            assert lamp.power_level == 100
+
+
+async def test_command_during_the_refresh_when_the_hub_changed_nothing(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """A same-state command gets no broadcast: the report is the hub's word.
+
+    HA shows the switch off; it was switched on at the wall during the
+    outage. The hub believes it on, so it drops the turn_on without RF or
+    broadcast, and only the report says the lamp is on.
+    """
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    await _first_session(emulated)
+    await emulator.wall_switch(SWITCH_ON, False)
+    await emulated.wait_states({SWITCH_ON: STATE_OFF})
+    with _report_before_command(emulated, SWITCH_ON):
+        connection = await _outage(emulated, {SWITCH_ON: {"power": True}})
+        await _wait_zones(emulated, {SWITCH_ON: "new"})
+        await _call_light(hass, SERVICE_TURN_ON, emulated.entity_id(SWITCH_ON))
+        await emulated.wait_states({SWITCH_ON: STATE_ON})
+
+    assert emulator.rf(SWITCH_ON, connection=connection)[-1].transmitted is False
+    assert emulator.zones[SWITCH_ON].lamp_on
+
+
+async def test_level_change_during_the_refresh_ends_at_the_new_level(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """Dimmed at the wall during the outage, then set to 100% from HA.
+
+    The report (on at 50) shows the command's Power, so it is applied as
+    it comes; the command's broadcast then brings the new level.
+    """
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    lounge = emulated.entity_id(DIMMER_ON)
+    await _first_session(emulated)
+    with _report_before_command(emulated, DIMMER_ON):
+        await _outage(emulated, {DIMMER_ON: {"power_level": 50}})
+        await _wait_zones(emulated, {DIMMER_ON: "new"})
+        await _call_light(hass, SERVICE_TURN_ON, lounge, brightness=255)
+    await asyncio.sleep(0.1)
+
+    assert emulator.zones[DIMMER_ON].lamp_level == 100
+    assert hass.states.get(lounge).attributes.get("brightness") == 255
+
+
+@pytest.mark.parametrize(
+    ("zid", "shown", "change"),
+    [
+        (SWITCH_ON, STATE_ON, {"power": False}),
+        (DIMMER_ON, STATE_ON, {"power": False}),
+        (ZONE_OFF, STATE_OFF, {"power": True, "power_level": 60}),
+    ],
+    ids=["switch-off-at-the-wall", "dimmer-off-at-its-level", "porch-on-at-the-wall"],
+)
+async def test_off_during_the_refresh_without_a_reboot(
+    hass: HomeAssistant,
+    emulated_setup: EmulatedIntegration,
+    zid: int,
+    shown: str,
+    change: dict[str, Any],
+) -> None:
+    """Changed at the wall during the outage, then turned off from HA.
+
+    The report shows the change, the off's broadcast follows: HA goes
+    straight to off, with no flap through the reported state.
+    """
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    await _first_session(emulated)
+    log = StateLog(hass, emulated)
+    with _report_before_command(emulated, zid):
+        await _outage(emulated, {zid: change})
+        await _wait_zones(emulated, {zid: "new"})
+        await _call_light(hass, SERVICE_TURN_OFF, emulated.entity_id(zid))
+        await emulated.wait_states({zid: STATE_OFF})
+    await asyncio.sleep(0.1)
+
+    assert _shown(log, zid) == list(dict.fromkeys([shown, STATE_OFF]))
+    assert not emulator.zones[zid].lamp_on
+
+
+async def test_command_during_the_refresh_whose_reply_is_lost(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """The on is carried out and broadcast, but its reply never comes."""
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    await _first_session(emulated)
+    log = StateLog(hass, emulated)
+    emulator.drop_replies(
+        lambda _c, request: request.get("Service") == "SetZoneProperties"
+        and request.get("ZID") == SWITCH_ON
+    )
+    with _report_before_command(emulated, SWITCH_ON):
+        await _reconnect_after(emulated, emulator.reboot)
+        await _wait_zones(emulated, {SWITCH_ON: "new", DIMMER_ON: HELD})
+        with pytest.raises(HomeAssistantError) as error:
+            await _call_light(hass, SERVICE_TURN_ON, emulated.entity_id(SWITCH_ON))
+
+    assert error.value.translation_key == "command_timeout"
+    assert emulator.zones[SWITCH_ON].lamp_on
+    assert emulated.state(SWITCH_ON) == STATE_ON
+    assert STATE_OFF not in log.states(SWITCH_ON)
+
+
+async def test_failed_command_during_the_refresh_shows_the_report(
+    hass: HomeAssistant,
+    emulated_setup: EmulatedIntegration,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The hub rejects the on: its report (off) is all there is."""
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    await _first_session(emulated)
+    original = emulator._handle_SetZoneProperties  # noqa: SLF001
+
+    def rejecting(conn: Any, request: dict, reply: dict) -> Any:
+        if request.get("ZID") == SWITCH_ON:
+            emulator._error(reply, "rejected", 99)  # noqa: SLF001
+            return None
+        return original(conn, request, reply)
+
+    monkeypatch.setattr(emulator, "_handle_SetZoneProperties", rejecting)
+    log = StateLog(hass, emulated)
+    with _report_before_command(emulated, SWITCH_ON):
+        await _reconnect_after(emulated, lambda: emulator.reboot(internet=False))
+        await _wait_zones(emulated, {SWITCH_ON: "new"})
+        with pytest.raises(HomeAssistantError):
+            await _call_light(hass, SERVICE_TURN_ON, emulated.entity_id(SWITCH_ON))
+
+    assert _shown(log, SWITCH_ON) == [STATE_ON, STATE_OFF]
+
+
+async def test_off_during_the_refresh_that_the_hub_never_shows(
+    hass: HomeAssistant,
+    emulated_setup: EmulatedIntegration,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Success replies with no broadcast at all: the off shows the report."""
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    await _first_session(emulated)
+    original = emulator._handle_SetZoneProperties  # noqa: SLF001
+
+    def silent(conn: Any, request: dict, reply: dict) -> Any:
+        if request.get("ZID") == SWITCH_ON:
+            return None  # Success, no RF, no broadcast
+        return original(conn, request, reply)
+
+    monkeypatch.setattr(emulator, "_handle_SetZoneProperties", silent)
+    log = StateLog(hass, emulated)
+    with _report_before_command(emulated, SWITCH_ON):
+        await _reconnect_after(emulated, lambda: emulator.reboot(internet=False))
+        await _wait_zones(emulated, {SWITCH_ON: "new"})
+        await _call_light(hass, SERVICE_TURN_OFF, emulated.entity_id(SWITCH_ON))
+
+    assert _shown(log, SWITCH_ON) == [STATE_ON, STATE_OFF]
+
+
 # ---- sessions ----
 
 

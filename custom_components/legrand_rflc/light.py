@@ -291,10 +291,16 @@ class _Switch(LightEntity):
         The command ends the zone's hold or queued re-assert.
         """
         plan = self._reconciler.command(self._zid, off=not power)
-        if plan is None:
-            await self._async_command(message, failed_key)
-        else:
-            await self._async_on_then_off(plan, message, failed_key)
+        ok = False
+        try:
+            if plan is None:
+                await self._async_command(message, failed_key)
+            else:
+                await self._async_on_then_off(plan, message, failed_key)
+            ok = True
+        finally:
+            # Also when cancelled.
+            self._reconciler.command_done(self._zid, ok=ok)
 
     async def _async_on_then_off(
         self, plan: OnThenOff, off_message: dict, failed_key: str

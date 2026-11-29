@@ -40,6 +40,13 @@ Newer information ends a hold or a queued re-assert and wins: a
 ZonePropertiesChanged for the zone that carries Power (all_on/all_off
 included) or an HA command for the zone.
 
+The hub answers in request order (Sources/Socket_Task.c:3258-3303), so a
+refresh report asked for before an HA command shows the hub before that
+command and arrives before its broadcast. If the command changes the
+Power the hub believes, or is an on-then-off, that broadcast follows: the
+report is kept back rather than shown for a moment, and applied only if
+the command fails or if it shows the Power the command set.
+
 Re-asserts run one zone at a time in one worker: SetZoneProperties Power
 true (and the remembered PowerLevel for a dimmer), never RampRate, never
 TriggerRampAllCommand, one attempt. The firmware drops an off for a zone it
@@ -191,6 +198,23 @@ class _Session:
     confirmation: asyncio.Future[bool] | None = None
     reasserted: list[str] = field(default_factory=list)
     failed: list[str] = field(default_factory=list)
+    # Zones whose refresh request has been written.
+    requested: set[int] = field(default_factory=set)
+
+
+@dataclass(slots=True)
+class _Superseded:
+    """An HA command sent while the zone's refresh report was on the way.
+
+    The hub answers in request order (Sources/Socket_Task.c:3258-3303), so
+    that report shows the hub before the command.
+    """
+
+    # The command's plan was on-then-off, and the Power it sets.
+    on_then_off: bool
+    power: bool
+    # The report, once it arrived and was kept back.
+    kept: Mapping[str, Any] | None = None
 
 
 def _shown_on(future: asyncio.Future[bool]) -> bool:
@@ -236,6 +260,9 @@ class Reconciler:
         # Restart announcements (reboot.restart_kind) logged on this
         # connection: the hub repeats some until it resets.
         self._announced: set[str] = set()
+        # Commands sent while the zone's report was on the way, by zone ID,
+        # until a newer frame or the command's end (see zone_report).
+        self._superseded: dict[int, _Superseded] = {}
         hub.on(hub.EVENT_AUTHENTICATED, self._on_authenticated)
         hub.on(hub.EVENT_DISCONNECTED, self._on_disconnected)
         hub.on(hub.EVENT_REPORT_ZONE_PROPERTIES, self._on_zone_report)
@@ -317,6 +344,7 @@ class Reconciler:
     def unregister(self, zid: int) -> None:
         """Stop refreshing zone zid."""
         self._entities.pop(zid, None)
+        self._superseded.pop(zid, None)
         self._waiting.discard(zid)
         if not self._waiting:
             self._all_reported.set()
@@ -332,6 +360,25 @@ class Reconciler:
         Return True if the entity should apply it now. Runs in the frame
         reader.
         """
+        properties = message.get(self._hub.PROPERTY_LIST)
+        superseded = self._superseded.get(zid)
+        if superseded is not None:
+            if superseded.kept is not None:
+                # A later report: newer than the one kept.
+                del self._superseded[zid]
+            elif superseded.on_then_off or (
+                not isinstance(properties, Mapping)
+                or properties.get(self._hub.POWER) is not superseded.power
+            ):
+                # Older than the command, which changes the Power the hub
+                # believes, so its broadcast follows: writing this report
+                # would flap the state. Kept in case the command fails.
+                superseded.kept = message
+                return False
+            else:
+                # The command may change nothing the hub believes (no
+                # broadcast then): this report is the hub's word.
+                del self._superseded[zid]
         session = self._session
         if session is None:
             return True
@@ -342,7 +389,6 @@ class Reconciler:
             # The re-assert's own outcome decides; a Power true report is
             # its confirmation (light.py resolves it).
             return False
-        properties = message.get(self._hub.PROPERTY_LIST)
         if (
             not entity.is_on
             or not isinstance(properties, Mapping)
@@ -376,11 +422,11 @@ class Reconciler:
         """
         session = self._session
         properties = message.get(self._hub.PROPERTY_LIST)
-        if (
-            session is None
-            or not isinstance(properties, Mapping)
-            or self._hub.POWER not in properties
-        ):
+        if not isinstance(properties, Mapping) or self._hub.POWER not in properties:
+            return
+        # Newer than a report kept back by zone_report().
+        self._superseded.pop(zid, None)
+        if session is None:
             return
         if session.zones.get(zid) in (_NEW, _HELD, _QUEUED):
             self._release(session, zid)
@@ -392,8 +438,13 @@ class Reconciler:
 
         Return OnThenOff if an off must be sent as on-then-off: the zone is
         held, its re-assert is queued or in flight, or HA shows it on and
-        it has not reported yet in this unreconciled session.
+        it has not reported yet in this unreconciled session. Call
+        command_done() when the command ends.
         """
+        superseded = self._superseded.get(zid)
+        if superseded is not None and superseded.kept is not None:
+            # Kept back for an earlier command: older than this one.
+            del self._superseded[zid]
         session = self._session
         if session is None or (state := session.zones.get(zid)) is None:
             return None
@@ -405,9 +456,34 @@ class Reconciler:
         plan = None
         if off and (state != _NEW or (entity is not None and entity.is_on)):
             plan = OnThenOff()
+        if state == _NEW and zid in session.requested:
+            # Its report is on the way and shows the hub before this command.
+            self._superseded[zid] = _Superseded(plan is not None, not off)
         self._release(session, zid)
         self._maybe_reconciled()
         return plan
+
+    @callback
+    def command_done(self, zid: int, *, ok: bool) -> None:
+        """The HA command for zone zid has ended; ok: the hub accepted it.
+
+        A report that command() made zone_report() keep back is applied if
+        the command failed: the hub's report is all there is. After a
+        success it is applied only if it shows the Power the command set,
+        since the command's broadcast can still follow its reply.
+        """
+        superseded = self._superseded.pop(zid, None)
+        if superseded is None or (kept := superseded.kept) is None:
+            return
+        if ok:
+            properties = kept.get(self._hub.PROPERTY_LIST)
+            if (
+                not isinstance(properties, Mapping)
+                or properties.get(self._hub.POWER) is not superseded.power
+            ):
+                return
+        if (entity := self._entities.get(zid)) is not None:
+            entity.apply_report(kept)
 
     @staticmethod
     def _release(session: _Session, zid: int) -> None:
@@ -461,6 +537,7 @@ class Reconciler:
 
     async def _on_authenticated(self, *_args: object) -> None:
         self._cancel()
+        self._superseded.clear()
         if self._shut_down:
             return
         if self._baseline is None:
@@ -485,6 +562,7 @@ class Reconciler:
 
     async def _on_disconnected(self, *_args: object) -> None:
         self._cancel()
+        self._superseded.clear()
         if (session := self._session) is not None:
             if session.candidate.announced_restart and self._baseline is not None:
                 # The reset after an announcement is unconditional: any
@@ -718,6 +796,9 @@ class Reconciler:
     async def _async_request(self, zids: list[int]) -> None:
         hub = self._hub
         for zid in zids:
+            if (session := self._session) is not None:
+                # send() writes before it can suspend.
+                session.requested.add(zid)
             await hub.send(hub.compose_report_zone_properties(zid))
 
     async def _async_wait_reports(self) -> list[int]:
