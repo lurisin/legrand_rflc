@@ -878,19 +878,40 @@ async def test_off_before_the_zones_report_is_on_then_off(
 
 
 async def test_off_during_a_reassert_reuses_its_confirmation(
-    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+    hass: HomeAssistant, emulated_rec: EmulatedIntegration
 ) -> None:
-    """Off while the zone's re-assert is in flight: no second on."""
-    emulated = emulated_setup
+    """Off while the zone's re-assert is in flight: no second on.
+
+    The off goes only after the hub showed the zone on. Sent while the
+    re-assert's on is still queued in the hub's RF task, the two would
+    transmit neither: a queued message carries no target, and the task
+    compares the zone's state with its target when it runs
+    (Sources/Socket_Task.c:6424, 6427-6428; Sources/RFM100_Tasks.c:
+    2083-2087, 2712-2735). The emulator handles one request at a time, so
+    only the send order shows it.
+    """
+    emulated = emulated_rec
     emulator = emulated.emulator
     await _first_session(emulated)
     emulator.rf_broadcast_delay = 0.1
+    sent = _record_sends(emulated)
+    shown_on = _record_power_on(emulated, SWITCH_ON)
     connection = await _reconnect_after(
         emulated, lambda: emulator.reboot(internet=False)
     )
     await _wait_zones(emulated, {SWITCH_ON: REASSERTING})
+    assert not shown_on
 
     await _call_light(hass, SERVICE_TURN_OFF, emulated.entity_id(SWITCH_ON))
+    off_sent = [
+        t
+        for t, message in sent
+        if message.get("Service") == "SetZoneProperties"
+        and message["ZID"] == SWITCH_ON
+        and message["PropertyList"] == {"Power": False}
+    ]
+    assert len(off_sent) == 1 and shown_on
+    assert off_sent[0] > shown_on[0]
     await _wait_reconciled(emulated)
     lamp = emulator.zones[SWITCH_ON]
     await emulator.wait_for(lambda: not lamp.lamp_on, what="lamp off")
