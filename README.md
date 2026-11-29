@@ -209,14 +209,15 @@ The integration compares what the hub sent in the last session with what it send
 |------|--------|---------|
 | R0 | The hub's MCU identifier changed: another hub answers at that address | unknown |
 | R1 | The hub announced a restart before the connection dropped (watchdog, system restart, firmware install) | restarted |
-| R2 | The hub's clock went from set to the value it starts from at power on (only when the hub has no internet) | restarted |
+| R2 | The hub's clock was set in the last session and is now back near the value it starts from at power on (the hub has had no internet since it started) | restarted |
 | R3 | `firstSystemTime`, the time of the hub's first clock sync since it started | same: not restarted; different: restarted |
 | R4 | The hub's memory allocation counters went backwards | restarted |
 
 How long it takes:
 
 - An announced restart (R1) is known as soon as the hub accepts the connection again.
-- Without internet, the hub's reply about its clock (R2) shows the restart within seconds.
+- If the hub's clock was set before the restart but the hub has no internet after it, the hub's reply about its clock (R2) shows the restart within seconds.
+- If the hub had no internet before the restart either, its clock proves nothing; the proof is its memory counters (R4), in its first memory broadcast after the restart, one to two minutes after it starts. If the last session saw no such broadcast, the verdict is "unknown" at the limit below.
 - With internet, the hub sets its clock as it starts, so the proof is its first diagnostics broadcast after the restart (R3), one to two minutes after it starts: count **2 to 3 minutes after the restart**.
 - If nothing decides within **210 seconds** of the reconnection, the verdict is "unknown".
 
@@ -234,7 +235,7 @@ Only a "restarted" verdict makes the integration send anything. In every other c
 
 ### Turning a light off during a hold
 
-An "off" for a held zone, or for one whose re-assert is still pending, is sent as **on, then off**: the integration turns the zone on, waits until the hub shows it on (up to 10 seconds), and then sends the off, so that the hub transmits it. If the lamp was really off, it can **blink briefly**.
+An "off" for a held zone, for one whose re-assert is still pending, or, after a reconnection, for a zone shown on that has not answered the refresh yet, is sent as **on, then off**: the integration turns the zone on, waits until the hub shows it on (up to 10 seconds), and then sends the off, so that the hub transmits it. If the lamp was really off, it can **blink briefly**.
 
 ### Limits
 
