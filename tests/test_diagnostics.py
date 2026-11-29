@@ -64,3 +64,79 @@ async def test_diagnostics_disconnected(hass: HomeAssistant) -> None:
 
     assert diag["hub"]["connected"] is False
     assert "zones" not in diag
+
+
+def _entry(hass: HomeAssistant, hub: MockHub) -> MockConfigEntry:
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={CONF_HOST: MOCK_HOST, CONF_MAC: MOCK_MAC},
+        unique_id=MOCK_HOST,
+    )
+    entry.add_to_hass(hass)
+    entry.runtime_data = LegrandRFLCData(hub=hub)
+    return entry
+
+
+async def test_diagnostics_zone_properties(hass: HomeAssistant) -> None:
+    """Each zone carries the PropertyList of its own report."""
+    zones = [
+        make_zone(0, "Living Room", "Dimmer", True, 75),
+        make_zone(1, "Kitchen", "Switch", False),
+    ]
+    hub = MockHub(zones=zones)
+
+    diag = await async_get_config_entry_diagnostics(hass, _entry(hass, hub))
+
+    assert diag["zones"] == [
+        {"zid": zone["zid"], "properties": zone["properties"]} for zone in zones
+    ]
+    assert hub.pending_replies() == []
+
+
+async def test_diagnostics_ignores_another_zones_report(
+    hass: HomeAssistant,
+) -> None:
+    """A report for another ZID is not taken for the zone's properties."""
+    hub = MockHub(
+        zones=[
+            make_zone(0, "Living Room", "Dimmer", True, 75),
+            make_zone(1, "Kitchen", "Switch", False),
+        ]
+    )
+    respond = hub._respond
+
+    async def swapped(_id: int, message: dict) -> None:
+        if message.get("Service") == "ReportZoneProperties":
+            message = {**message, "ZID": 1 - message["ZID"]}
+        await respond(_id, message)
+
+    hub._respond = swapped
+
+    diag = await async_get_config_entry_diagnostics(hass, _entry(hass, hub))
+
+    assert diag["zones"] == [
+        {"zid": 0, "properties": {}},
+        {"zid": 1, "properties": {}},
+    ]
+
+
+async def test_diagnostics_hub_lost_during_queries(hass: HomeAssistant) -> None:
+    """A disconnect between two zone queries ends them without waiting."""
+    hub = MockHub(
+        zones=[
+            make_zone(0, "Living Room", "Dimmer", True, 75),
+            make_zone(1, "Kitchen", "Switch", False),
+        ]
+    )
+    respond = hub._respond
+
+    async def drop_after_first_zone(_id: int, message: dict) -> None:
+        await respond(_id, message)
+        if message.get("ZID") == 0:
+            await hub.disconnect()
+
+    hub._respond = drop_after_first_zone
+
+    diag = await async_get_config_entry_diagnostics(hass, _entry(hass, hub))
+
+    assert [zone["zid"] for zone in diag["zones"]] == [0]

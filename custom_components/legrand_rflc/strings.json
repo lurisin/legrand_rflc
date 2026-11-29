@@ -104,6 +104,9 @@
         },
         "ramp_all_timeout": {
             "message": "The hub at {host} did not confirm the command in time"
+        },
+        "ramp_all_not_connected": {
+            "message": "The hub at {host} is not connected"
         }
     },
     "services": {

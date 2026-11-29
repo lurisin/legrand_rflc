@@ -17,7 +17,7 @@ from homeassistant.core import HomeAssistant, ServiceCall, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 
 from .const import COMMAND_TIMEOUT, DOMAIN
-from .hub import Hub
+from .hub import Hub, NotConnectedError
 
 SERVICE_ALL_ON: Final = "all_on"
 SERVICE_ALL_OFF: Final = "all_off"
@@ -63,7 +63,16 @@ async def _async_trigger_ramp_all(hub: Hub, power_level: int) -> None:
         else:
             result.set_result(None)
 
-    await hub.handle_send(handle, hub.compose_trigger_ramp_all(power_level))
+    try:
+        cancel = await hub.handle_send(
+            handle, hub.compose_trigger_ramp_all(power_level)
+        )
+    except NotConnectedError as err:
+        raise HomeAssistantError(
+            translation_domain=DOMAIN,
+            translation_key="ramp_all_not_connected",
+            translation_placeholders={"host": hub.host()},
+        ) from err
     try:
         await asyncio.wait_for(result, COMMAND_TIMEOUT)
     except TimeoutError as err:
@@ -72,6 +81,8 @@ async def _async_trigger_ramp_all(hub: Hub, power_level: int) -> None:
             translation_key="ramp_all_timeout",
             translation_placeholders={"host": hub.host()},
         ) from err
+    finally:
+        cancel()
 
 
 async def _async_ramp_all(hass: HomeAssistant, power_level: int) -> None:

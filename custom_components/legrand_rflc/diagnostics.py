@@ -12,6 +12,7 @@ from homeassistant.const import CONF_AUTHENTICATION
 from homeassistant.core import HomeAssistant
 
 from .const import LegrandRFLCConfigEntry
+from .hub import NotConnectedError
 
 _LOGGER: Final = logging.getLogger(__name__)
 
@@ -52,13 +53,17 @@ async def async_get_config_entry_diagnostics(
         if not zone_list_future.done():
             zone_list_future.set_result(message.get(hub.ZONE_LIST, []))
 
-    await hub.handle_send(handle_zones, hub.compose_list_zones())
-
+    try:
+        cancel = await hub.handle_send(handle_zones, hub.compose_list_zones())
+    except NotConnectedError:
+        return diag
     try:
         zone_items = await asyncio.wait_for(zone_list_future, timeout=5.0)
-    except asyncio.TimeoutError:
+    except TimeoutError:
         _LOGGER.warning("Timeout querying zone list for diagnostics")
         return diag
+    finally:
+        cancel()
 
     # Query each zone's properties.
     zones: list[dict[str, Any]] = []
@@ -69,25 +74,34 @@ async def async_get_config_entry_diagnostics(
         )
 
         async def handle_zone(
-            msg: Mapping, _future: asyncio.Future[dict[str, Any]] = zone_future
+            msg: Mapping,
+            _future: asyncio.Future[dict[str, Any]] = zone_future,
+            _zid: int = zid,
         ) -> None:
-            try:
-                hub.StatusError(msg).raise_if()
-            except hub.StatusError:
-                if not _future.done():
-                    _future.set_result({})
+            if _future.done():
                 return
-            if not _future.done():
-                _future.set_result(dict(msg.get(hub.PROPERTY_LIST, {})))
-
-        await hub.handle_send(
-            handle_zone, hub.compose_report_zone_properties(zid)
-        )
+            # Only this zone's report: error replies carry no ZID.
+            if (
+                hub.StatusError(msg)
+                or msg.get(hub.SERVICE) != hub.REPORT_ZONE_PROPERTIES
+                or msg.get(hub.ZID) != _zid
+            ):
+                _future.set_result({})
+                return
+            _future.set_result(dict(msg.get(hub.PROPERTY_LIST, {})))
 
         try:
+            cancel = await hub.handle_send(
+                handle_zone, hub.compose_report_zone_properties(zid)
+            )
+        except NotConnectedError:
+            break
+        try:
             props = await asyncio.wait_for(zone_future, timeout=5.0)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             props = {}
+        finally:
+            cancel()
 
         zones.append({"zid": zid, "properties": props})
 
