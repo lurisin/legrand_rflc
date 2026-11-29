@@ -246,6 +246,7 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
         firmware_version: str = "emulator",
         free_memory: int = 40000,
         effective_time_zone: int = 0,
+        broadcast_before_reply: bool = True,
     ) -> None:
         self.mac = mac
         self.key = key
@@ -284,6 +285,13 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
         self._talking.set()
         self.hold_greeting = False  # accept TCP but send no greeting yet
         self.reply_delay = 0.0
+        # True: a SetZoneProperties that the RF task acts on has its
+        # ZonePropertiesChanged sent before the reply. The RF task (priority
+        # 14) outranks the socket task (18) and broadcasts before it
+        # transmits (Tasks.c:58, 62; RFM100_Tasks.c:2756-2786), so when it is
+        # idle that is the firmware's usual order. False, or a
+        # rf_broadcast_delay (the RF task busy): the reply goes first.
+        self.broadcast_before_reply = broadcast_before_reply
         self.rf_broadcast_delay = 0.0
         self._rules: list[ReplyRule] = []
 
@@ -831,8 +839,10 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
         zone.ramp_rate = properties.get("RampRate", DEFAULT_RAMP_RATE)
         if "Name" in properties:
             zone.name = properties["Name"]
-        after = []
+        actions = _Actions()
         if broadcast:
+            # Socket_Task.c:6436-6462: a copy of the request, sent after the
+            # reply (Socket_Task.c:3300-3303), without Power.
             echo = copy.deepcopy(request)
             echo_properties = echo["PropertyList"]
             if not transmit and zone.device_type == SWITCH:
@@ -845,7 +855,7 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
             async def send_echo() -> None:
                 await self.broadcast(echo)
 
-            after.append(send_echo)
+            actions.after.append(send_echo)
         if transmit:
 
             async def ramp() -> None:
@@ -853,8 +863,11 @@ class LC7001Emulator:  # pylint: disable=too-many-instance-attributes
                     await asyncio.sleep(self.rf_broadcast_delay)
                 await self._ramp(zone, target_power, target_level, "json", conn.number)
 
-            after.append(ramp)
-        return after
+            if self.broadcast_before_reply and not self.rf_broadcast_delay:
+                actions.before.append(ramp)
+            else:
+                actions.after.append(ramp)
+        return actions
 
     async def _ramp(
         self,

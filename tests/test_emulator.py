@@ -980,3 +980,50 @@ async def test_ramp_all_broadcasts_every_zone_before_its_reply(
         reply, before = await _ramp_all(client, 101)
     assert reply["Status"] == "Error"
     assert before == []
+
+
+# ---- Broadcast and reply order ----
+
+
+@pytest.mark.parametrize(
+    ("emulator_options", "rf_delay", "expected"),
+    [
+        ({}, 0.0, ["rf", "reply", "echo"]),
+        ({"broadcast_before_reply": False}, 0.0, ["reply", "echo", "rf"]),
+        ({}, 0.05, ["reply", "echo", "rf"]),
+    ],
+)
+async def test_rf_broadcast_and_reply_order(
+    lc7001: LC7001Emulator, rf_delay: float, expected: list[str]
+) -> None:
+    """By default the RF task's broadcast precedes the reply.
+
+    The handler's echo (here for RampRate, without Power) always follows
+    the reply. With the option off, or the RF task busy, the reply is
+    first.
+    """
+    lc7001.rf_broadcast_delay = rf_delay
+    async with RawClient(lc7001) as client:
+        reply, frames = await _set_zone(client, 0, Power=False, RampRate=30)
+        index = client.frames.index(reply)
+        order = sorted(
+            [("reply", index)]
+            + [
+                (
+                    "rf" if "Power" in frame["PropertyList"] else "echo",
+                    client.frames.index(frame),
+                )
+                for frame in frames
+            ],
+            key=lambda item: item[1],
+        )
+    assert [name for name, _index in order] == expected
+    echo = next(frame for frame in frames if "Power" not in frame["PropertyList"])
+    assert echo == {
+        "ID": 0,
+        "Service": "ZonePropertiesChanged",
+        "ZID": 0,
+        "PropertyList": {"RampRate": 30},
+        "Status": "Success",
+    }
+    assert _zone_changed(0, False, 75) in frames
