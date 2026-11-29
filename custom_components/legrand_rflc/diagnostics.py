@@ -12,7 +12,6 @@ from homeassistant.const import CONF_AUTHENTICATION
 from homeassistant.core import HomeAssistant
 
 from .const import LegrandRFLCConfigEntry
-from .hub import NotConnectedError
 
 _LOGGER: Final = logging.getLogger(__name__)
 
@@ -55,7 +54,7 @@ async def async_get_config_entry_diagnostics(
 
     try:
         cancel = await hub.handle_send(handle_zones, hub.compose_list_zones())
-    except NotConnectedError:
+    except OSError:  # NotConnectedError, or what the socket stored
         return diag
     try:
         zone_items = await asyncio.wait_for(zone_list_future, timeout=5.0)
@@ -94,7 +93,7 @@ async def async_get_config_entry_diagnostics(
             cancel = await hub.handle_send(
                 handle_zone, hub.compose_report_zone_properties(zid)
             )
-        except NotConnectedError:
+        except OSError:  # NotConnectedError, or what the socket stored
             break
         try:
             props = await asyncio.wait_for(zone_future, timeout=5.0)

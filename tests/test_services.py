@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 from unittest.mock import patch
 
 import pytest
@@ -279,14 +280,21 @@ async def test_failing_hub_does_not_stop_the_others(
 # ---- The handle_send contract ----
 
 
+@pytest.mark.parametrize(
+    "error",
+    [
+        NotConnectedError("not connected"),
+        # What a failed recv stores and drain() raises; not a ConnectionError.
+        OSError(errno.EHOSTUNREACH, "No route to host"),
+    ],
+    ids=["not-connected", "socket-error"],
+)
 async def test_hub_lost_before_send_raises(
-    hass: HomeAssistant, setup_integration: MockHub
+    hass: HomeAssistant, setup_integration: MockHub, error: OSError
 ) -> None:
     """A hub that disconnects just before the send fails at once."""
     hub = setup_integration
-    with patch.object(
-        hub, "handle_send", side_effect=NotConnectedError("not connected")
-    ):
+    with patch.object(hub, "handle_send", side_effect=error):
         with pytest.raises(HomeAssistantError) as exc_info:
             await hass.services.async_call(DOMAIN, "all_off", blocking=True)
 

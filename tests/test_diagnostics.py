@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 from collections.abc import Callable
 from unittest.mock import AsyncMock, patch
 
@@ -195,4 +196,55 @@ async def test_diagnostics_zone_timeout_leaves_no_reply_handler(
         {"zid": 0, "properties": zones[0]["properties"]},
         {"zid": 1, "properties": {}},
     ]
+    assert hub.pending_replies() == []
+
+
+def _socket_error_on(hub: MockHub, failing: Callable[[dict], bool]) -> None:
+    """Make handle_send raise what a failed recv stores, for some messages.
+
+    OSError(EHOSTUNREACH) is what StreamWriter.drain() raises after asyncio
+    stored a failed recv in the reader; it is not a ConnectionError.
+    """
+    handle_send = hub.handle_send
+
+    async def handle_send_or_fail(handler, message: dict):
+        if failing(message):
+            raise OSError(errno.EHOSTUNREACH, "No route to host")
+        return await handle_send(handler, message)
+
+    hub.handle_send = handle_send_or_fail
+
+
+async def test_diagnostics_socket_error_on_the_zone_list(
+    hass: HomeAssistant,
+) -> None:
+    """A socket error at the zone list query: the diagnostics without zones."""
+    hub = MockHub(zones=[make_zone(0, "Living Room", "Dimmer", True, 75)])
+    _socket_error_on(hub, lambda message: message.get("Service") == "ListZones")
+
+    diag = await async_get_config_entry_diagnostics(hass, _entry(hass, hub))
+
+    assert diag["hub"]["connected"] is True
+    assert "zones" not in diag
+    assert hub.pending_replies() == []
+
+
+async def test_diagnostics_socket_error_between_zone_queries(
+    hass: HomeAssistant,
+) -> None:
+    """A socket error at a zone query ends the queries without waiting."""
+    zones = [
+        make_zone(0, "Living Room", "Dimmer", True, 75),
+        make_zone(1, "Kitchen", "Switch", False),
+    ]
+    hub = MockHub(zones=zones)
+    _socket_error_on(
+        hub,
+        lambda message: message.get("Service") == "ReportZoneProperties"
+        and message.get("ZID") == 1,
+    )
+
+    diag = await async_get_config_entry_diagnostics(hass, _entry(hass, hub))
+
+    assert diag["zones"] == [{"zid": 0, "properties": zones[0]["properties"]}]
     assert hub.pending_replies() == []

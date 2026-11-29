@@ -17,7 +17,7 @@ from homeassistant.core import HomeAssistant, ServiceCall, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 
 from .const import COMMAND_TIMEOUT, DOMAIN
-from .hub import Hub, NotConnectedError
+from .hub import Hub
 
 SERVICE_ALL_ON: Final = "all_on"
 SERVICE_ALL_OFF: Final = "all_off"
@@ -67,7 +67,7 @@ async def _async_trigger_ramp_all(hub: Hub, power_level: int) -> None:
         cancel = await hub.handle_send(
             handle, hub.compose_trigger_ramp_all(power_level)
         )
-    except NotConnectedError as err:
+    except OSError as err:  # NotConnectedError, or what the socket stored
         raise HomeAssistantError(
             translation_domain=DOMAIN,
             translation_key="ramp_all_not_connected",
