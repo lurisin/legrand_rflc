@@ -877,6 +877,37 @@ async def test_off_before_the_zones_report_is_on_then_off(
         ]
 
 
+async def test_off_before_the_zones_report_for_a_zone_shown_off_is_plain(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """An off for an unreported zone HA shows off: turn_off is unchanged.
+
+    Only a zone HA shows on is sent as on-then-off before its report; here
+    the off goes alone and the hub drops it, so the lamp never lights.
+    """
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    porch = emulated.entity_id(ZONE_OFF)
+    number = len(emulator.connections) + 1
+    held = emulator.hold_replies(
+        lambda conn, request: conn == number
+        and request.get("Service") == "ReportZoneProperties"
+        and request.get("ZID") == ZONE_OFF
+    )
+    assert await _outage(emulated) == number
+    await _wait_zones(emulated, {ZONE_OFF: "new", DIMMER_ON: DONE})
+
+    await _call_light(hass, SERVICE_TURN_OFF, porch)
+    await emulator.release_replies(held)
+
+    assert [p for z, p in _set_zone_requests(emulated, number) if z == ZONE_OFF] == [
+        {"Power": False}
+    ]
+    assert not emulator.rf(ZONE_OFF, power=True, connection=number)
+    assert not emulator.zones[ZONE_OFF].lamp_on
+    await emulated.wait_states({ZONE_OFF: STATE_OFF})
+
+
 async def test_off_during_a_reassert_reuses_its_confirmation(
     hass: HomeAssistant, emulated_rec: EmulatedIntegration
 ) -> None:
