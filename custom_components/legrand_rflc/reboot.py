@@ -248,6 +248,8 @@ def update(marker: Marker, message: Mapping[str, Any], monotonic: float) -> bool
     if not isinstance(message, Mapping):
         return False
     service = message.get(_SERVICE)
+    if service is not None and not isinstance(service, str):
+        return False
     debug: DebugFrame | None = None
     if service in _PROPERTY_LIST_SERVICES:
         properties = message.get(_PROPERTY_LIST)

@@ -573,6 +573,8 @@ def test_update_ignores_eliot_errors() -> None:
         {"ID": 0, "CurrentTime": 5},  # no Service and no debug Context
         {"ID": 0, "Context": "Watchdog:", "CurrentTime": 5},
         {"Service": None, "CurrentTime": 5},
+        {"Service": ["ping"], "CurrentTime": 5},
+        {"Service": {"ping": 1}, "CurrentTime": 5},
     ],
 )
 def test_update_ignores_other_frames(frame: dict[str, Any]) -> None:
