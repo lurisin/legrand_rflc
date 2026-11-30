@@ -288,6 +288,12 @@ class _Superseded:
     kept: Mapping[str, Any] | None = None
 
 
+def _verdict(session: _Session, zid: int) -> str | None:
+    """The verdict that judges zone zid: its judge's, else the baseline's."""
+    judge = session.judges.get(zid)
+    return session.verdict if judge is None else judge.verdict
+
+
 def _in_doubt_plan(off: bool) -> OnThenOff | ConfirmOn:
     """The plan of an HA command for a zone whose hub state is in doubt."""
     return OnThenOff() if off else ConfirmOn()
@@ -519,8 +525,7 @@ class Reconciler:
             self._settle(zid)
             self._maybe_reconciled()
             return True
-        judge = session.judges.get(zid)
-        verdict = session.verdict if judge is None else judge.verdict
+        verdict = _verdict(session, zid)
         if verdict is None:
             session.held[zid] = message
             session.zones[zid] = _HELD
@@ -602,7 +607,8 @@ class Reconciler:
 
         The zone's hub state is in doubt when it is held, its re-assert is
         queued or in flight, HA shows it on and it has not reported yet in
-        this unreconciled session, or it is in doubt after a restart (HA
+        this unreconciled session (unless its verdict is "not_rebooted":
+        the hub knows it), or it is in doubt after a restart (HA
         showed it on and it did not report in the session whose verdict
         for it was "rebooted", until a hub frame shows it). Return
         OnThenOff for an off in these states, and ConfirmOn for an on
@@ -632,7 +638,16 @@ class Reconciler:
             return _in_doubt_plan(off) if doubt else None
         entity = self._entities.get(zid)
         plan = None
-        if doubt or state != _NEW or (entity is not None and entity.is_on):
+        if (
+            doubt
+            or state != _NEW
+            or (
+                entity is not None
+                and entity.is_on
+                # The hub did not restart: it knows the zone.
+                and _verdict(session, zid) != reboot.NOT_REBOOTED
+            )
+        ):
             plan = _in_doubt_plan(off)
         if state == _NEW and zid in session.requested:
             # Its report is on the way and shows the hub before this command.
@@ -1116,12 +1131,10 @@ class Reconciler:
         # them off since the boot, so an off for them stays on-then-off.
         unreported: list[str] = []
         for zid, state in session.zones.items():
-            judge = session.judges.get(zid)
-            verdict = session.verdict if judge is None else judge.verdict
             entity = self._entities.get(zid)
             if (
                 state == _NEW
-                and verdict == reboot.REBOOTED
+                and _verdict(session, zid) == reboot.REBOOTED
                 and entity is not None
                 and entity.is_on
             ):

@@ -1014,6 +1014,42 @@ async def test_off_before_the_zones_report_for_a_zone_shown_off_is_plain(
     await emulated.wait_states({ZONE_OFF: STATE_OFF})
 
 
+async def test_off_before_the_zones_report_after_not_rebooted_is_plain(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """The verdict says the hub did not restart before the hall reports.
+
+    The hall was switched off at the wall during a plain outage, and its
+    report is late. The hub cannot have forgotten anything, so an off from
+    HA goes alone (the hub drops it as same-state) and the lamp, really
+    off, does not light for a moment.
+    """
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    hall = emulator.zones[SWITCH_ON]
+    await _first_session(emulated)
+    held = _hold_switch_reports(emulated)
+    with patch.object(reconcile_module, "REFRESH_RETRY", LONG_RETRY):
+        connection = await _outage(emulated, {SWITCH_ON: {"power": False}})
+        await emulator.minute()
+        await emulated.wait_until(
+            lambda: (session := _reconciler(emulated)._session) is not None  # noqa: SLF001
+            and session.verdict == reboot.NOT_REBOOTED,
+            what="not_rebooted",
+        )
+        assert _session_zones(emulated)[SWITCH_ON] == "new"
+        assert emulated.state(SWITCH_ON) == STATE_ON and not hall.lamp_on
+
+        await _call_light(hass, SERVICE_TURN_OFF, emulated.entity_id(SWITCH_ON))
+        await emulator.release_replies(held)
+        await _wait_reconciled(emulated, 3)
+
+    assert _zone_writes(emulated, connection, SWITCH_ON) == [{"Power": False}]
+    assert not emulator.rf(SWITCH_ON, power=True, connection=connection)
+    assert not hall.lamp_on
+    await emulated.wait_states({SWITCH_ON: STATE_OFF})
+
+
 async def test_off_during_a_reassert_reuses_its_confirmation(
     hass: HomeAssistant, emulated_rec: EmulatedIntegration
 ) -> None:
