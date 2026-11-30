@@ -1106,3 +1106,49 @@ async def test_last_restart_sensor_says_the_saved_state_was_used(
     assert attributes["reasserted_zones"] == [
         emulated.entity_id(zid) for zid in ON_ZONES
     ]
+
+
+async def test_a_lost_setup_report_does_not_block_the_session(
+    hass: HomeAssistant,
+    hass_storage: dict[str, Any],
+    emulated_setup: EmulatedIntegration,
+    restarter: Restarter,
+) -> None:
+    """A zone report of the light platform never comes: still reconciled.
+
+    The session waits for the platform's reports as long as a refresh waits
+    for its own (twice REFRESH_RETRY), then settles: the new baseline is
+    saved, so a later restart is not compared with the old boot.
+    """
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    saved = await _saved_session(hass_storage, emulated)
+    old_first_sync = saved["data"]["hub"]["first_system_time"]
+    await restarter.stop(power_cut={"storage": hass_storage, "stored": saved})
+    await emulator.reboot(internet=True)
+    rule = emulator.drop_replies(
+        lambda _c, request: request.get("Service") == "ReportZoneProperties"
+        and request.get("ZID") == SWITCH_OFF
+    )
+    assert await restarter.start(wait=False)
+    await emulated.wait_states({SWITCH_ON: STATE_ON, DIMMER_ON: STATE_ON})
+    assert emulated.state(SWITCH_OFF) is None or emulated.state(
+        SWITCH_OFF
+    ) in (STATE_UNAVAILABLE,)
+    await emulator.minute()
+    await _wait_reconciled(emulated, timeout=5.0)
+    rule.active = False
+
+    assert _set_zone_requests(emulated) == [
+        (SWITCH_ON, {"Power": True}),
+        (DIMMER_ON, {"Power": True, "PowerLevel": LEVEL}),
+    ]
+    data = await _wait_saved(
+        hass_storage,
+        emulated,
+        lambda data: data["hub"]["first_system_time"] not in (None, old_first_sync),
+        "the new boot saved",
+    )
+    assert data["hub"]["first_system_time"] == emulator.first_system_time
+    # The zone without a light keeps what was saved for it.
+    assert data["zones"][str(SWITCH_OFF)] == {"on": False, "level": None}

@@ -235,6 +235,24 @@ Only a "restarted" verdict makes the integration send anything. In every other c
 - A zone that such a dropped connection had already settled (its report shown, a wall switch or All On / All Off, a command from Home Assistant that was sent to the hub, or a confirmed re-assert) is compared with that connection instead: only a restart since then re-asserts it, so an off made at the wall in between is kept. A command that sent nothing, such as an off still waiting for a re-assert when the connection dropped, does not count.
 - A restart is logged and listed once, with every zone re-asserted for it, even when the re-asserts spread over connections that dropped.
 
+### After a Home Assistant restart or a reload
+
+Since version 1.3.0 the integration remembers, across a Home Assistant restart and a reload of the integration, what Home Assistant showed of each light (on or off, and a dimmer's level as the hub reported it) and what it knew about the hub's current boot. It writes them about 3 seconds after each change, in `.storage/legrand_rflc.<entry id>`, and at once when the integration is unloaded. A light that is unavailable keeps the state it showed before, and a held light is saved on. Removing the integration deletes the file.
+
+When the integration starts again, its first connection to the hub is handled like a reconnection, compared with what was saved:
+
+- A light saved **on** that the hub reports off (at 100% for a dimmer) is created on, at its saved level, and **held** until the verdict. If the hub restarted, it is re-asserted at the saved level, one light at a time, as after a reconnection. It is never shown off in between: it goes from unavailable straight to on.
+- Every other light is created as the hub reports it, at once, and takes commands normally from the first second. A plain Home Assistant restart adds no wait and no blink for these lights.
+- If the hub did not restart (only Home Assistant restarted), the hub's report wins: a light switched off at the wall while Home Assistant was down is shown off once the verdict is in, usually within 2 minutes.
+- Without saved data (the first start after installing 1.3.0) the hub's report is used as it is, as in 1.2.0. If the saved data cannot be used, a warning says so and the same happens. A file that is not valid JSON is moved aside by Home Assistant itself, which then shows a repair.
+
+How the verdict works after a restart of Home Assistant:
+
+- R0, R3 and R4 compare values that belong to the hub's boot, so they work across a restart. R1 does too.
+- R2 compares how long the hub has been running with the time since the saved clock reading, measured with Home Assistant's clock. It is the usual power-cut case: the hub had internet before the cut and has none after it, because the modem and the gateway restart too. R2 then decides as soon as the hub answers. Home Assistant's clock can be wrong after a power cut (no time sync without internet, no battery clock on some hardware). R2 still decides as long as it is less than about an hour behind; a clock that is ahead does not matter.
+- If R2 cannot decide (its reply from the hub is lost, or Home Assistant's clock is more than an hour behind) and the hub's clock was set in the saved session, the held lights wait for the hub's first diagnostics broadcast (R3). That wait lasts up to **30 minutes** instead of 210 seconds, because a hub whose name lookups get no answer sends that broadcast only about 16 minutes after it starts. The lights are then re-asserted, still without being shown off.
+- If the hub's clock had never been set in the saved session (for example a second power cut before the internet came back), only its memory counters (R4) can prove a restart, in its first memory broadcast. If that comes after 210 seconds, the verdict is "unknown": the hub's report wins, a warning is logged, and the saved "on" is not kept.
+
 ### Turning a light off during a hold
 
 An "off" for a held zone, for one whose re-assert is still pending, or, after a reconnection, for a zone shown on that has not answered the refresh yet (unless the verdict already says that the hub did not restart), and, after a restart, for a zone shown on that never answered the refresh (until the hub shows that zone again), is sent as **on, then off**: the integration turns the zone on, waits until the hub shows it on (up to 10 seconds), and then sends the off, so that the hub transmits it. If the lamp was really off, it can **blink briefly**. If the connection drops between the "on" and the "off", the off fails with an error ("the hub is not connected") and the lamp is **left on**, even if it was off before. Once the connection is back, the hub reports it on and Home Assistant shows it on: turn it off again. The same happens when the action is cancelled in that gap (a script or automation that is stopped or restarted), or when the integration is unloaded. If the hub also restarted in that gap, see "A restart soon after a reconnection is not always seen" under Limits.
@@ -252,7 +270,13 @@ An "on" for such a zone is sent as it is, but it ends only once the hub shows th
 - **A zone that does not answer after a restart is not re-asserted.** If the hub restarted and never answers the refresh for a zone that Home Assistant shows on, nothing is sent for that zone and it keeps showing on. Until the hub shows the zone again (a wall switch, All On / All Off, an on from Home Assistant, or a report other than the state after a restart), an off from Home Assistant is sent as on, then off, and the lamp can blink. If the hub's report comes later, for example with a diagnostics download, the zone is shown off as reported even if the lamp is still on; an off from Home Assistant still reaches it.
 - **An All On / All Off at a connection loss.** If the connection is dying when All On / All Off is sent during a hold, the command can fail with a timeout without reaching the hub. Home Assistant then treats the held lamps as settled: after the next reconnection they are shown as the hub reports them (off) once the 210-second limit passes, even if they are on, and nothing is sent for them. A warning lists them.
 - **A command cut off by a drop can leave a lamp shown off.** A command from Home Assistant counts as soon as it is sent, because the hub may have received it. If the connection drops before the hub confirms it, Home Assistant cannot tell whether it arrived, and the next connection compares that zone with the connection that dropped, not with the restart before it. If the hub provably has not restarted since then, its report wins at once, with no warning; if nothing can be proved, its report wins after 210 seconds and a warning lists the zone. Either way a lamp that is still on can be shown off, and nothing is sent for it. Turn it on and then off from Home Assistant, or use the wall switch.
-- **After a Home Assistant restart (or a reload of the integration) the hub's report is used as it is**: nothing is remembered from before. If the hub restarted meanwhile, lamps that are still on are shown off, and an off from Home Assistant does not reach them. Turn them on and then off from Home Assistant, or use the wall switch, to bring the hub back in step.
+- **The last seconds before a power cut can be lost.** A change is written about 3 seconds after it happens, and a power cut writes nothing more. A change made in the last seconds before the cut is not remembered: the light comes back as it was before that change.
+- **After a long outage the lights come back as they were before it.** The saved state has no age limit: lights that were on when the power went come back on when the hub and Home Assistant are back, at whatever hour that is.
+- **A command for a light that is not available is lost.** Until the hub answers after Home Assistant starts, its lights do not exist yet: Home Assistant retries the setup every 5 to 80 seconds. While the hub is disconnected they are unavailable. In both cases Home Assistant drops a light command for them with a warning (`Referenced entities light.hall are missing or not currently available`) and the integration never sees it. After a power cut the hub needs 1 to 3 minutes to come back. An automation that turns a light off in that time, for example one that runs 2 minutes after the start, or a timer restored from before the restart that finishes, does nothing. When the hub is back, a light saved on is turned back on. Send the off again once the lights are available.
+- **A light switched off at the wall while only Home Assistant was down** reports off, like a light the hub forgot. It is held, shown on, until the verdict, usually within 2 minutes. An off from Home Assistant in that time is sent as on, then off, and the lamp can blink.
+- **A cut of only the lights' circuit is not handled.** If the lamps lose power while the hub and Home Assistant stay up, the hub can believe a zone on while the device came back off. The hub then drops a later "on" for it, because it believes the zone is already on. Turn it off and on again from Home Assistant, or use the wall switch.
+- **Two power cuts in a row without internet.** If the hub's clock was never set since the first cut, the second one can only be proven by its memory counters, in time or not: see "After a Home Assistant restart or a reload".
+- **What a dropped connection had settled is forgotten at a restart.** While Home Assistant stays up, a light settled in a connection that dropped is compared with that connection (see "What happens to the lights"). After a restart of Home Assistant every light is compared with the saved session.
 
 ### Where to see it
 
@@ -265,8 +289,9 @@ The hub device has a diagnostic sensor, **Last restart**: when the hub's current
 | `detected_at` | When the verdict was reached |
 | `reasserted_zones` | The lights re-asserted after the last detected restart |
 | `failed_reasserts` | The lights whose re-assert failed or was not confirmed |
+| `from_saved_state` | `true` if the last verdict compared the hub with the state saved before a Home Assistant restart or a reload (and its re-asserts used that state), `false` if with the state kept while Home Assistant stayed up |
 
-The integration's diagnostics download (**⋮** → **Download diagnostics** on the integration) includes the same information.
+The integration's diagnostics download (**⋮** → **Download diagnostics** on the integration) includes the same information, and the saved state under `saved_state`: what was loaded when the integration started (`loaded_at_setup`), what was last written (`last_saved`) and what would be written now (`to_save`). Each has the lights (`zones`, by zone number), the hub's boot identity (`hub`) and the time it was saved (`saved_at`).
 
 The log lines, from the `custom_components.legrand_rflc` loggers (`<host>` is the hub's address):
 
@@ -274,6 +299,11 @@ The log lines, from the `custom_components.legrand_rflc` loggers (`<host>` is th
 |-------|---------|
 | INFO | `<host>: reconnection verdict: rebooted (tier R3)` |
 | WARNING | `<host>: the hub restarted (tier R3) and forgot the zone states; re-asserted: light.hall, light.lounge; failed: none` |
+| INFO | `<host>: reconnection verdict: rebooted (tier R2) since the state saved before the HA restart or entry reload` |
+| WARNING | `<host>: the hub restarted (tier R2) and forgot the zone states; re-asserted from the state saved before the HA restart or entry reload: light.hall, light.lounge; failed: none` |
+| INFO | `<host>: no proof within 210.0 s whether the hub restarted since the state saved before the HA restart or entry reload; waiting for its first diagnostics (R3), up to 1800.0 s; held: light.hall` |
+| WARNING | `<host>: cannot tell whether the hub restarted since the state saved before the HA restart or entry reload (no proof within 1800.0 s); its report wins, nothing is re-asserted; shown as reported: light.hall` |
+| WARNING | `<host>: the light states saved before the restart are not usable (zones is not an object); the hub's report is used as it is` |
 | WARNING | `<host>: the hub restarted (tier R2) and forgot the zone states; re-asserted: light.lounge; failed: none; not reported: light.hall` (light.hall never answered the refresh) |
 | WARNING | `light.lounge: re-assert failed: no confirmation from the hub within 10.0 s` |
 | WARNING | `<host>: cannot tell whether the hub restarted (no proof within 210.0 s); its report wins, nothing is re-asserted; shown as reported: light.hall` |

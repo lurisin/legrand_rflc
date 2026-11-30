@@ -448,9 +448,11 @@ class Reconciler:
         self._baseline_saved = False
         # The boot identity of the baseline last saved (see _identity).
         self._saved_identity: tuple[Any, ...] | None = None
-        # The light platform creates the entities in the first session.
+        # The light platform creates the entities in the first session;
+        # set once it is done (or will not be).
         self._creating = True
-        # Held entities adopted (adopt()) and not registered yet.
+        self._created = asyncio.Event()
+        # Entities adopted (adopt()) and not registered yet.
         self._adopting: dict[int, ZoneEntity] = {}
         # Light entities by zone ID.
         self._entities: dict[int, ZoneEntity] = {}
@@ -600,12 +602,14 @@ class Reconciler:
         report win (not_rebooted, unknown); the verdict then decides it as
         any held zone. Every other zone is created as reported.
 
-        Until it registers, a held entity is reached through _entity(), and
-        the Reconciler passes it what the hub broadcasts for its zone (it
-        does not listen yet): ZonePropertiesChanged and the Power true that
+        Until it registers, the entity is reached through _entity(), and the
+        Reconciler passes it what the hub broadcasts for its zone (it does
+        not listen yet): ZonePropertiesChanged and the Power true that
         confirms a re-assert.
         """
         saved = self._restored_zones.pop(zid, None)
+        # Until it listens itself, the Reconciler passes it its broadcasts.
+        self._adopting[zid] = entity
         if (session := self._session) is None:
             return
         properties = message.get(self._hub.PROPERTY_LIST)
@@ -624,7 +628,6 @@ class Reconciler:
             self._settle(zid)
             return
         entity.restore(saved)
-        self._adopting[zid] = entity
         if verdict == reboot.REBOOTED:
             session.zones[zid] = _QUEUED
             session.queue.append(zid)
@@ -650,6 +653,7 @@ class Reconciler:
     def zones_created(self) -> None:
         """The light platform has handled every zone report of its setup."""
         self._creating = False
+        self._created.set()
         self._restored_zones.clear()
         if (session := self._session) is not None and session.creating:
             session.creating = False
@@ -1086,6 +1090,7 @@ class Reconciler:
         self._announced.clear()
         # The light platform's replies of that session will not come.
         self._creating = False
+        self._created.set()
         self._restored_zones.clear()
         self._adopting.clear()
         self._baseline_changed()
@@ -1238,6 +1243,7 @@ class Reconciler:
             # The light platform's last replies are lost: do not wait.
             session.creating = False
             self._creating = False
+            self._created.set()
         # Zones settled in a session that dropped, still undecided.
         applied: list[str] = []
         for judge in session.others:
@@ -1575,6 +1581,16 @@ class Reconciler:
             # disconnect handler cancels it): nothing to log.
             _LOGGER.debug("%s: refresh ended: %s", host, err)
             return
+        if (session := self._session) is not None and session.creating:
+            # The light platform asks for the reports of this session: as
+            # long as the refresh would wait for its own.
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._created.wait(), 2 * REFRESH_RETRY)
+            if session.creating:
+                _LOGGER.debug("%s: the zone reports of the setup did not all come", host)
+                session.creating = False
+                self._creating = False
+                self._created.set()
         self._refresh_task = None
         if (session := self._session) is not None:
             session.refresh_done = True
@@ -1612,18 +1628,20 @@ class Reconciler:
                 # Removed meanwhile: its outcome is nobody's.
                 _LOGGER.debug("%s: re-assert abandoned", entity.entity_id)
                 continue
+            # An adopted entity has its entity id once HA has added it.
+            name = entity.entity_id or f"zone {zid}"
             if failure is None:
                 self._settle(zid)
             else:
-                _LOGGER.warning("%s: re-assert failed: %s", entity.entity_id, failure)
+                _LOGGER.warning("%s: re-assert failed: %s", name, failure)
             if (report := self._report) is not None:
                 # A zone re-asserted again for the same restart: its last
                 # outcome counts.
                 for outcomes in (report.reasserted, report.failed):
                     with contextlib.suppress(ValueError):
-                        outcomes.remove(entity.entity_id)
+                        outcomes.remove(name)
                 outcome = report.reasserted if failure is None else report.failed
-                outcome.append(entity.entity_id)
+                outcome.append(name)
         self._worker_task = None
         self._maybe_reconciled()
 
