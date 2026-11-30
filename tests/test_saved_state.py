@@ -1,0 +1,176 @@
+"""Unit tests of saved_state: what the store holds and how it is read back."""
+
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import pytest
+
+from custom_components.legrand_rflc import reboot
+from custom_components.legrand_rflc.saved_state import (
+    InvalidSavedState,
+    SavedZone,
+    marker_from_dict,
+    marker_to_dict,
+    parse,
+    snapshot,
+    storage_key,
+)
+
+NOW = datetime(2026, 11, 30, 15, 0, tzinfo=UTC)
+MONOTONIC = 5000.0
+
+
+def _marker(**changes: Any) -> reboot.Marker:
+    values: dict[str, Any] = {
+        "mcuid": "00000000 00000000 00000000 00000001",
+        "current_time": 1_764_500_000,
+        "current_time_monotonic": MONOTONIC - 30.0,
+        "effective_tz": -18000,
+        "first_system_time": 1_764_400_000,
+        "malloc_count": 123456,
+        "free_count": 123400,
+        "announced_restart": False,
+    }
+    values.update(changes)
+    return reboot.Marker(**values)
+
+
+def test_storage_key() -> None:
+    assert storage_key("abc") == "legrand_rflc.abc"
+
+
+def test_marker_round_trip_moves_the_monotonic_clock() -> None:
+    """The reception time survives a new process through the wall clock."""
+    marker = _marker()
+    data = marker_to_dict(marker, NOW, MONOTONIC)
+    assert data["current_time_received"] == (NOW - timedelta(seconds=30)).isoformat()
+    json.dumps(data)
+
+    # A new process: an hour later, its monotonic clock restarted near 0.
+    later = NOW + timedelta(hours=1)
+    loaded = marker_from_dict(data, later, 12.0)
+    assert loaded is not None
+    assert loaded.current_time_monotonic == pytest.approx(12.0 - 3630.0)
+    assert loaded == reboot.Marker(
+        **{
+            **marker_to_dict_fields(marker),
+            "current_time_monotonic": loaded.current_time_monotonic,
+        }
+    )
+
+
+def marker_to_dict_fields(marker: reboot.Marker) -> dict[str, Any]:
+    return {
+        "mcuid": marker.mcuid,
+        "current_time": marker.current_time,
+        "current_time_monotonic": marker.current_time_monotonic,
+        "effective_tz": marker.effective_tz,
+        "first_system_time": marker.first_system_time,
+        "malloc_count": marker.malloc_count,
+        "free_count": marker.free_count,
+        "announced_restart": marker.announced_restart,
+    }
+
+
+def test_restored_marker_decides_r2_after_a_power_cut() -> None:
+    """The saved synced clock against a hub booted 90 s ago without internet."""
+    data = marker_to_dict(_marker(), NOW, MONOTONIC)
+    later = NOW + timedelta(minutes=45)
+    baseline = marker_from_dict(data, later, 100.0)
+    assert baseline is not None
+    candidate = reboot.Marker(
+        current_time=reboot.SEEDED_TIME + 90 - (-18000),
+        current_time_monotonic=100.0,
+        effective_tz=-18000,
+    )
+    assert reboot.decide(baseline, candidate) == (
+        reboot.REBOOTED,
+        reboot.TIER_SEEDED_CLOCK,
+    )
+
+
+@pytest.mark.parametrize(
+    ("behind", "tier"),
+    [(3000.0, reboot.TIER_SEEDED_CLOCK), (7200.0, None)],
+    ids=["within-slack", "beyond-slack"],
+)
+def test_r2_tolerates_ha_clock_behind_up_to_the_slack(
+    behind: float, tier: str | None
+) -> None:
+    """HA's clock behind the save time (no RTC): R2 up to SEEDED_SLACK."""
+    data = marker_to_dict(_marker(), NOW, MONOTONIC)
+    # The cut lasted 10 minutes, but HA's clock reads `behind` s earlier.
+    ha_now = NOW + timedelta(minutes=10) - timedelta(seconds=behind)
+    baseline = marker_from_dict(data, ha_now, 100.0)
+    assert baseline is not None
+    candidate = reboot.Marker(
+        current_time=reboot.SEEDED_TIME + 120 + 18000,
+        current_time_monotonic=100.0,
+        effective_tz=-18000,
+    )
+    assert reboot.decide(baseline, candidate)[1] == tier
+
+
+def test_empty_marker_reads_as_none() -> None:
+    data = marker_to_dict(reboot.Marker(), NOW, MONOTONIC)
+    assert data["current_time_received"] is None
+    assert marker_from_dict(data, NOW, MONOTONIC) is None
+    assert marker_from_dict(None, NOW, MONOTONIC) is None
+
+
+def test_snapshot_and_parse() -> None:
+    zones = {
+        3: SavedZone(on=False),
+        0: SavedZone(on=True, level=None),
+        1: SavedZone(on=True, level=40),
+    }
+    data = snapshot(_marker(), zones, NOW, MONOTONIC)
+    assert data["saved_at"] == NOW.isoformat()
+    assert list(data["zones"]) == ["0", "1", "3"]
+    assert data["zones"]["1"] == {"on": True, "level": 40}
+    json.dumps(data)
+
+    state = parse(json.loads(json.dumps(data)), NOW, MONOTONIC)
+    assert state.zones == zones
+    assert state.saved_at == NOW
+    assert state.marker is not None
+    assert state.marker.first_system_time == 1_764_400_000
+    assert state.raw == data
+
+
+def test_parse_without_hub() -> None:
+    state = parse({"zones": {}, "hub": None}, NOW, MONOTONIC)
+    assert state.marker is None
+    assert state.zones == {}
+    assert state.saved_at is None
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        None,
+        [],
+        {"zones": []},
+        {"zones": {"x": {"on": True}}},
+        {"zones": {"-1": {"on": True}}},
+        {"zones": {"01": {"on": True}}},
+        {"zones": {"0": {"on": 1}}},
+        {"zones": {"0": {"on": True, "level": 0}}},
+        {"zones": {"0": {"on": True, "level": True}}},
+        {"zones": {}, "saved_at": 5},
+        {"zones": {}, "saved_at": "yesterday"},
+        {"zones": {}, "hub": []},
+        {"zones": {}, "hub": {"mcuid": 5}},
+        {"zones": {}, "hub": {"announced_restart": "no"}},
+        {"zones": {}, "hub": {"current_time": 1.5}},
+        {"zones": {}, "hub": {"malloc_count": -1}},
+        {"zones": {}, "hub": {"free_count": 2**32}},
+        {"zones": {}, "hub": {"current_time_received": 7}},
+    ],
+)
+def test_parse_rejects_the_wrong_shape(data: Any) -> None:
+    with pytest.raises(InvalidSavedState):
+        parse(data, NOW, MONOTONIC)

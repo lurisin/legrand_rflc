@@ -38,6 +38,21 @@ VERDICT_CAP: Final = 210.0
 # an off sent as on-then-off.
 REASSERT_CONFIRM: Final = 10.0
 
+# The verdict cap while the baseline is the one saved before an HA restart
+# or entry reload and it has a firstSystemTime: then R3 decides at the
+# hub's first BroadcastDiagnostics, however late, so the held zones wait
+# for it. A hub that boots while no DNS server answers sends its first
+# broadcasts only after 4 sync tries (Sources/Event_Task.c:572-587), each
+# resolving pool.ntp.org and www.nist.gov up to 3 times (Sources/
+# Event_Task.c:986-989, 819-822, Includes/defines.h:325) with up to 40 s per
+# resolution (MQX/rtcs/source/if/dnsutil.c:837, MQX/rtcs/source/include/
+# dns.h:84): 960 s per tick, plus up to a minute before the first tick.
+RESTORED_VERDICT_CAP: Final = 1800.0
+
+# Seconds a change of what HA shows waits before it is written to the
+# store; later changes push the write back. A power cut can lose that much.
+SAVE_DELAY: Final = 3.0
+
 
 @dataclass
 class LegrandRFLCData:

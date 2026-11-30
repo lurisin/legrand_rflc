@@ -45,6 +45,9 @@ async def async_get_config_entry_diagnostics(
         },
         # Kept across reconnections: also useful while disconnected.
         "restart": _restart_info(entry.runtime_data.reconciler.restart_info),
+        # The store kept across HA restarts and entry reloads: zones, the
+        # hub's boot identity (the baseline) and when it was saved.
+        "saved_state": entry.runtime_data.reconciler.saved_state,
     }
 
     if not (hub.connected and hub.authenticated):

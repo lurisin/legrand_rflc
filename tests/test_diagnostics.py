@@ -27,6 +27,7 @@ NO_RESTART_INFO = {
     "detected_at": None,
     "reasserted_zones": [],
     "failed_reasserts": [],
+    "from_saved_state": None,
     "watchdog_normal_at": None,
     "diagnostic_errors": None,
 }

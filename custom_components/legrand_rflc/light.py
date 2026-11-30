@@ -15,13 +15,15 @@ from homeassistant.components.light import (
     LightEntity,
     LightEntityFeature,
 )
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity import DeviceInfo
 
 from .const import COMMAND_TIMEOUT, DOMAIN, REASSERT_CONFIRM, LegrandRFLCConfigEntry
 from .hub import Hub, NotConnectedError
 from .reconcile import ConfirmOn, OnThenOff, Reconciler
+from .saved_state import SavedZone
 
 _LOGGER: Final = logging.getLogger(__name__)
 
@@ -58,6 +60,8 @@ class _Switch(LightEntity):
         # Waiting for the hub to show the zone on (Power true in a report or
         # a ZonePropertiesChanged): set to True then, failed on disconnect.
         self._power_on: set[asyncio.Future[bool]] = set()
+        # Listening to the hub (async_added_to_hass ran): writes allowed.
+        self._listening = False
 
     @property
     def available(self) -> bool:
@@ -86,6 +90,7 @@ class _Switch(LightEntity):
         # Emitted only for ReportZoneProperties replies with this ZID,
         # whoever asked (the Reconciler's refresh after authentication).
         hub.on(f"{hub.EVENT_REPORT_ZONE_PROPERTIES}:{zid}", self._zone_report)
+        self._listening = True
         self._reconciler.register(zid, self)
         hub.on(hub.EVENT_CONNECTED, self._on_availability_changed)
         hub.on(hub.EVENT_DISCONNECTED, self._on_disconnected)
@@ -96,6 +101,7 @@ class _Switch(LightEntity):
         """Unsubscribe from hub events when entity is removed."""
         hub = self._hub
         zid = self._zid
+        self._listening = False
         self._reconciler.unregister(zid)
         with contextlib.suppress(ValueError):
             hub.off(
@@ -159,7 +165,7 @@ class _Switch(LightEntity):
     async def _zone_properties_changed(self, message: Mapping) -> None:
         """Handle zone property change events from the hub."""
         self._reconciler.zone_changed(self._zid, message)
-        self._resolve_power_on(message)
+        self.resolve_power_on(message)
         self._apply_properties(message)
         self.async_write_ha_state()
 
@@ -167,16 +173,39 @@ class _Switch(LightEntity):
         """Apply a ReportZoneProperties reply for this zone (or hold it)."""
         if self._hub.StatusError(message):
             return
-        self._resolve_power_on(message)
+        self.resolve_power_on(message)
         if self._reconciler.zone_report(self, self._zid, message):
             self.apply_report(message)
+
+    @callback
+    def async_write_ha_state(self) -> None:
+        """Write the state, and tell the Reconciler what HA shows (saved)."""
+        super().async_write_ha_state()
+        self._reconciler.zone_shown(self._zid, self.shown_zone())
 
     # ---- for the Reconciler ----
 
     def apply_report(self, message: Mapping) -> None:
-        """Apply a zone report and write the state."""
+        """Apply a zone report and write the state.
+
+        Before the entity listens (adopted, not added yet) only the
+        properties are set: its first write follows.
+        """
         self._apply_properties(message)
-        self.async_write_ha_state()
+        if self._listening:
+            self.async_write_ha_state()
+
+    def set_properties(self, message: Mapping) -> None:
+        """Apply a zone report or broadcast without writing the state."""
+        self._apply_properties(message)
+
+    def restore(self, saved: SavedZone) -> None:
+        """Show what was saved before the restart (not added yet)."""
+        self._attr_is_on = saved.on
+
+    def shown_zone(self) -> SavedZone:
+        """What HA shows, as the store keeps it."""
+        return SavedZone(on=bool(self._attr_is_on))
 
     def is_boot_default(self, properties: Mapping) -> bool:
         """True for what every zone reports after a hub boot: Power false.
@@ -216,7 +245,8 @@ class _Switch(LightEntity):
         if not future.done():
             future.set_result(False)
 
-    def _resolve_power_on(self, message: Mapping) -> None:
+    def resolve_power_on(self, message: Mapping) -> None:
+        """Resolve the expect_power_on() futures if message shows it on."""
         hub = self._hub
         properties = message.get(hub.PROPERTY_LIST)
         if not isinstance(properties, Mapping) or properties.get(hub.POWER) is not True:
@@ -472,6 +502,20 @@ class _Dimmer(_Switch):
         ):
             self._hub_level = level
 
+    def restore(self, saved: SavedZone) -> None:
+        """Show what was saved, and re-assert at the saved level."""
+        super().restore(saved)
+        if saved.level is not None:
+            self._attr_brightness = self._to_ha(saved.level)
+            self._hub_level = saved.level
+
+    def shown_zone(self) -> SavedZone:
+        """On, and the hub's level a re-assert would send."""
+        level = self._hub_level
+        if level is None and self.brightness:
+            level = min(max(self._from_ha(self.brightness), 1), self.US)
+        return SavedZone(on=bool(self._attr_is_on), level=level)
+
     def _apply_properties(self, message: Mapping) -> None:
         """Apply zone properties including brightness."""
         super()._apply_properties(message)
@@ -538,24 +582,46 @@ async def async_setup_entry(
     """Set up the Legrand RFLC integration light platform."""
     hub = entry.runtime_data.hub
     reconciler = entry.runtime_data.reconciler
+    registry = er.async_get(hass)
+
+    def disabled(zid: int) -> bool:
+        """HA does not add a disabled entity: it must hold nothing."""
+        entity_id = registry.async_get_entity_id("light", DOMAIN, f"{hub.host()}:{zid}")
+        registry_entry = entity_id and registry.async_get(entity_id)
+        return bool(registry_entry and registry_entry.disabled)
 
     async def zones(message: Mapping) -> None:
+        remaining = 0
+
         async def zone(message: Mapping) -> None:
-            if error := hub.StatusError(message):
-                # Error replies carry no ZID and no PropertyList.
-                _LOGGER.warning(
-                    "%s: cannot read a zone's properties: %s",
-                    hub.host(),
-                    error.args[2] or "hub error",
-                )
-                return
-            zid: int = message[hub.ZID]
-            properties = message[hub.PROPERTY_LIST]
-            device_type: str = properties[hub.DEVICE_TYPE]
-            if device_type == hub.DIMMER:
-                async_add_entities([_Dimmer(hub, reconciler, zid, properties)], False)
-            elif device_type == hub.SWITCH:
-                async_add_entities([_Switch(hub, reconciler, zid, properties)], False)
+            nonlocal remaining
+            try:
+                if error := hub.StatusError(message):
+                    # Error replies carry no ZID and no PropertyList.
+                    _LOGGER.warning(
+                        "%s: cannot read a zone's properties: %s",
+                        hub.host(),
+                        error.args[2] or "hub error",
+                    )
+                    return
+                zid: int = message[hub.ZID]
+                properties = message[hub.PROPERTY_LIST]
+                device_type: str = properties[hub.DEVICE_TYPE]
+                entity: _Switch
+                if device_type == hub.DIMMER:
+                    entity = _Dimmer(hub, reconciler, zid, properties)
+                elif device_type == hub.SWITCH:
+                    entity = _Switch(hub, reconciler, zid, properties)
+                else:
+                    return
+                if not disabled(zid):
+                    # Before it is added: it may be created as saved.
+                    reconciler.adopt(entity, zid, message)
+                async_add_entities([entity], False)
+            finally:
+                remaining -= 1
+                if remaining == 0:
+                    reconciler.zones_created()
 
         if error := hub.StatusError(message):
             _LOGGER.warning(
@@ -563,8 +629,14 @@ async def async_setup_entry(
                 hub.host(),
                 error.args[2] or "hub error",
             )
+            reconciler.zones_created()
             return
-        for item in message[hub.ZONE_LIST]:
+        items = message[hub.ZONE_LIST]
+        reconciler.zones_listed([item[hub.ZID] for item in items])
+        remaining = len(items)
+        if not remaining:
+            reconciler.zones_created()
+        for item in items:
             await hub.handle_send(
                 zone, hub.compose_report_zone_properties(item[hub.ZID])
             )

@@ -275,7 +275,14 @@ def _last_restart(hass: HomeAssistant) -> State:
 
 
 def _attributes(state: State) -> dict[str, Any]:
-    keys = ("verdict", "tier", "detected_at", "reasserted_zones", "failed_reasserts")
+    keys = (
+        "verdict",
+        "tier",
+        "detected_at",
+        "reasserted_zones",
+        "failed_reasserts",
+        "from_saved_state",
+    )
     return {key: state.attributes[key] for key in keys}
 
 
@@ -289,6 +296,7 @@ NO_VERDICT = {
     "detected_at": None,
     "reasserted_zones": [],
     "failed_reasserts": [],
+    "from_saved_state": None,
 }
 
 
@@ -408,6 +416,7 @@ async def test_last_restart_sensor_after_a_restart(
         "tier": reboot.TIER_FIRST_SYNC,
         "reasserted_zones": [emulated.entity_id(zid) for zid in ON_ZONES],
         "failed_reasserts": [],
+        "from_saved_state": False,
     }
 
 
@@ -499,6 +508,7 @@ async def test_diagnostics_carry_the_restart_info(
         "tier": reboot.TIER_FIRST_SYNC,
         "reasserted_zones": [emulated.entity_id(zid) for zid in ON_ZONES],
         "failed_reasserts": [],
+        "from_saved_state": False,
         "diagnostic_errors": {
             "rfm100MsgAllocErr:": 3,
             "socketMonMsgAllocErr:": 0,
