@@ -19,6 +19,7 @@ from homeassistant.helpers.typing import ConfigType
 
 from .const import DOMAIN, LegrandRFLCConfigEntry, LegrandRFLCData
 from .hub import Authenticator, Connector, Hub
+from .reconcile import Reconciler
 from .services import async_setup_services
 
 _LOGGER: Final = logging.getLogger(__name__)
@@ -60,7 +61,10 @@ async def async_setup_entry(
         ) from err
 
     hub = Hub(host, **kwargs)
-    entry.runtime_data = LegrandRFLCData(hub=hub)
+    # Before hub.loop() starts, so that no authentication is missed.
+    reconciler = Reconciler(hass, entry, hub)
+    entry.async_on_unload(reconciler.async_shutdown)
+    entry.runtime_data = LegrandRFLCData(hub=hub, reconciler=reconciler)
 
     # Register the hub device.
     mac_raw: str = data.get(CONF_MAC, "")

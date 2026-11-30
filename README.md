@@ -11,6 +11,7 @@ Control your Legrand RF light switches and dimmers directly from Home Assistant 
 > **This is a fork** of [MichaelB2018/legrand_rflc](https://github.com/MichaelB2018/legrand_rflc). It adds:
 >
 > - the [All On / All Off](#all-on--all-off) actions, which switch every zone of the house at the same instant;
+> - light states that stay right after a reconnection or a hub restart (see [Reconnection and hub restarts](#reconnection-and-hub-restarts));
 > - the standard light icons: a bulb when on, a crossed-out bulb when off.
 >
 > Report problems with this version in [this repository's issues](https://github.com/lurisin/legrand_rflc/issues).
@@ -33,7 +34,8 @@ Once installed, every light zone configured on your LC7001 appears as a Home Ass
 - **Switches** — on/off control
 - **Dimmers** — on/off, brightness slider, and transition/fade support
 - **Real-time updates** — when someone uses a physical switch, Home Assistant updates instantly
-- **Diagnostic sensors** — zone count, time zone, DST status, location, and add-a-light mode on the hub device
+- **Diagnostic sensors** — zone count, time zone, DST status, location, add-a-light mode, and the hub's last restart on the hub device
+- **Reliable states after a reconnection or a hub restart** (see [Reconnection and hub restarts](#reconnection-and-hub-restarts))
 - **All On / All Off actions** — switch the whole house at the same instant (see [All On / All Off](#all-on--all-off))
 
 ---
@@ -93,6 +95,8 @@ Use this if you don't have HACS or prefer to manage files yourself.
            ├── hub.py
            ├── icons.json
            ├── light.py
+           ├── reboot.py
+           ├── reconcile.py
            ├── sensor.py
            ├── services.py
            ├── services.yaml
@@ -179,6 +183,114 @@ If you have more than one LC7001, the command goes to every hub that is connecte
 
 ---
 
+## Reconnection and hub restarts
+
+The integration keeps one connection to the hub. The hub sends something at least every 5 seconds (a ping when it has nothing else to say). After 20 seconds without anything, the integration closes the connection and connects again at once; if the hub does not answer, it tries again after 1, 2, 4… seconds, up to about 4 minutes between attempts.
+
+### After a reconnection
+
+- While the connection is down, the lights and the hub's sensors are **unavailable**. A light command that was still waiting for the hub's reply when the connection dropped fails at once with "the hub is not connected", instead of waiting for the 5-second timeout. All On / All Off still wait the 5 seconds and then report that the hub did not confirm the command.
+- As soon as the hub accepts the connection again, the integration asks it for the state of every zone. Each reply is applied when it arrives, so the refresh takes a few seconds; commands and wall switches work normally meanwhile. A zone that has not answered after 10 seconds is asked again, and one still missing after 20 seconds is logged. If the hub restarted, an off for such a zone that Home Assistant shows on is still sent as on, then off (see "Turning a light off during a hold").
+
+### Why a hub restart matters
+
+The LC7001 keeps the on/off state of its zones in memory only. After a restart (a power cut, a firmware update, or the hub's own watchdog) it believes that **every zone is off** and every dimmer at 100%, whatever the lamps really do, and it never asks the devices. Two things follow:
+
+- after the reconnection the hub reports the lamps that are still on as off;
+- the hub drops an "off" for a zone it believes off: it sends nothing over the radio. An automation that turns those lamps off later does nothing, and they stay on.
+
+So, after each reconnection, before it believes an "off" for a lamp that Home Assistant shows on, the integration decides whether the hub restarted while the connection was down.
+
+### How a restart is detected
+
+The integration compares what the hub sent in the last session with what it sends in the new one. The first signal that decides wins:
+
+| Tier | Signal | Verdict |
+|------|--------|---------|
+| R0 | The hub's MCU identifier changed: another hub answers at that address | unknown |
+| R1 | The hub announced a restart before the connection dropped (watchdog, system restart, firmware install, forced restart) | restarted |
+| R2 | The hub's clock was set in the last session and is now back near the value it starts from at power on (the hub has had no internet since it started) | restarted |
+| R3 | `firstSystemTime`, the time of the hub's first clock sync since it started | same: not restarted; different: restarted |
+| R4 | The hub's memory allocation counters went backwards | restarted |
+
+How long it takes:
+
+- An announced restart (R1) is known as soon as the hub accepts the connection again.
+- If the hub's clock was set before the restart but the hub has no internet after it, the hub's reply about its clock (R2) shows the restart within seconds.
+- If the hub had no internet before the restart either, its clock proves nothing; the proof is its memory counters (R4), in its first memory broadcast after the restart, one to two minutes after it starts, or later when the hub's name lookups get no answer (it tries to set its clock before each broadcast). If the last session saw no such broadcast, or the proof comes after the limit below, the verdict is "unknown".
+- With internet, the hub sets its clock as it starts, so the proof is its first diagnostics broadcast after the restart (R3), one to two minutes after it starts: count **2 to 3 minutes after the restart**.
+- If nothing decides within **210 seconds** of the reconnection, the verdict is "unknown".
+
+Only a "restarted" verdict makes the integration send anything. In every other case the hub's report wins, as it did before this version.
+
+### What happens to the lights
+
+- A zone that Home Assistant shows off, or whose report is anything but the state after a restart (on at any level, or a dimmer off at a level other than 100%), is shown as the hub reports it, at once.
+- A zone that Home Assistant shows **on** and that the hub reports off (at 100% for a dimmer) is **held**: Home Assistant keeps showing it on until the verdict, for at most 210 seconds after each reconnection.
+  - **Restarted:** the integration re-asserts the zone. It sends "on", with the dimmer's last level as the hub reported it, one zone at a time and once, and waits up to 10 seconds for the hub to show the zone on. A lamp that is already on should not change (not verified: the switch and dimmer firmware is not available), it ramps at the hub's default rate, and once the hub shows the zone on it knows its state again, so a later "off" really turns it off (see the limit on failed re-asserts). Zones that Home Assistant showed off get no command.
+  - **Not restarted:** the hub's report wins (someone switched the lamp off at the wall during the outage), and the zone is shown off.
+  - **Unknown:** the hub's report wins and a warning is logged. If a proof of a restart comes later, nothing is sent; another warning lists the zones that were shown off and may still be on.
+- Newer information ends a hold and wins: All On / All Off from Home Assistant, as soon as it is called, and a command from Home Assistant for that zone. A wall switch, another app or a hub scene ends it when the hub's broadcast for that zone arrives. A re-assert sent just before that broadcast arrives (about one network round trip) is handled by the hub after the switch, and turns the lamp back on.
+- If the connection drops again during a hold, the zone stays held and the next connection is compared with the last session that was settled.
+- A zone that such a dropped connection had already settled (its report shown, a wall switch or All On / All Off, a command from Home Assistant that was sent to the hub, or a confirmed re-assert) is compared with that connection instead: only a restart since then re-asserts it, so an off made at the wall in between is kept. A command that sent nothing, such as an off still waiting for a re-assert when the connection dropped, does not count.
+- A restart is logged and listed once, with every zone re-asserted for it, even when the re-asserts spread over connections that dropped.
+
+### Turning a light off during a hold
+
+An "off" for a held zone, for one whose re-assert is still pending, or, after a reconnection, for a zone shown on that has not answered the refresh yet (unless the verdict already says that the hub did not restart), and, after a restart, for a zone shown on that never answered the refresh (until the hub shows that zone again), is sent as **on, then off**: the integration turns the zone on, waits until the hub shows it on (up to 10 seconds), and then sends the off, so that the hub transmits it. If the lamp was really off, it can **blink briefly**. If the connection drops between the "on" and the "off", the off fails with an error ("the hub is not connected") and the lamp is **left on**, even if it was off before. Once the connection is back, the hub reports it on and Home Assistant shows it on: turn it off again. The same happens when the action is cancelled in that gap (a script or automation that is stopped or restarted), or when the integration is unloaded. If the hub also restarted in that gap, see "A restart soon after a reconnection is not always seen" under Limits.
+
+An "on" for such a zone is sent as it is, but it ends only once the hub shows the zone on (normally at once, at most 10 seconds after the hub's reply), and an "off" sent meanwhile waits for the same. Other lights wait behind it: the other lights of the same call, and on Home Assistant 2026.10 any other call to these lights. While the zone's re-assert is in flight, the on ends at its reply, and an off waits for the re-assert's confirmation instead. The hub's radio task reads a zone's target only when it gets to it, so an off that arrives before it has sent the on would cancel the on, and the hub would then drop every later off.
+
+### Limits
+
+- **An off at a wall switch can be reversed.** If someone turns a lamp off at its wall switch while Home Assistant is disconnected, and the hub restarts during that outage (before or after the press), Home Assistant never sees that off: the hub reports the zone off like every other zone after a restart, and the integration turns the lamp back on.
+- **A failed re-assert is not retried.** For a light listed in `failed_reasserts`, or named in a "re-assert failed" warning, the hub may still believe the zone off while the lamp is on and Home Assistant shows it on. An off from Home Assistant is then dropped by the hub: the lamp stays on and Home Assistant keeps showing it on. Turn it on and then off from Home Assistant, or use the wall switch, to bring the hub back in step.
+- **A plain turn-on during a hold sets a dimmer to 100%.** A turn-on without a brightness, for a dimmer that is held, queued for a re-assert or not yet reported after a reconnection, is sent as "on" alone, as before. If the hub restarted, its level for the zone is the 100% it starts with, so the lamp ramps to 100% and Home Assistant then shows 100%, although it showed the dimmer on at its level. A turn-on with a brightness keeps that brightness.
+- **A level set by another app right after a restart is not seen.** If another app sets a dimmer's level, or turns it off with a level, after the hub restarted and before Home Assistant reconnected, the hub only records that level: it believes the lamp off and sends nothing over the radio. Home Assistant then shows the dimmer off while it stays on, and an off from Home Assistant does not reach it. Turn it on and then off, or use the wall switch.
+- **Two restarts in quick succession can be reported as one.** If the hub restarts again while the reconnection after a first restart is still being settled, and the connection drops in between, the next connection can find the restart only against the same earlier connection, and takes it for the first one. The zones are re-asserted, but one warning covers both restarts, and **Last restart** and `detected_at` keep the first until a later restart.
+- **A restart soon after a reconnection is not always seen.** A reconnection is settled only once its verdict is in, up to 210 seconds later. If the connection drops again before that and the hub restarts meanwhile, the zones that connection had already shown (reported, switched, commanded or re-asserted) are compared with it. If it ended before it could prove anything, for example before the hub's first minute broadcasts, those zones are shown off as the hub reports them after 210 seconds, even if a lamp is still on, and nothing is sent for them. A warning lists them. This also happens after a plain network drop: every zone that answered the reconnection counts as shown.
+- **A zone that does not answer after a restart is not re-asserted.** If the hub restarted and never answers the refresh for a zone that Home Assistant shows on, nothing is sent for that zone and it keeps showing on. Until the hub shows the zone again (a wall switch, All On / All Off, an on from Home Assistant, or a report other than the state after a restart), an off from Home Assistant is sent as on, then off, and the lamp can blink. If the hub's report comes later, for example with a diagnostics download, the zone is shown off as reported even if the lamp is still on; an off from Home Assistant still reaches it.
+- **An All On / All Off at a connection loss.** If the connection is dying when All On / All Off is sent during a hold, the command can fail with a timeout without reaching the hub. Home Assistant then treats the held lamps as settled: after the next reconnection they are shown as the hub reports them (off) once the 210-second limit passes, even if they are on, and nothing is sent for them. A warning lists them.
+- **A command cut off by a drop can leave a lamp shown off.** A command from Home Assistant counts as soon as it is sent, because the hub may have received it. If the connection drops before the hub confirms it, Home Assistant cannot tell whether it arrived, and the next connection compares that zone with the connection that dropped, not with the restart before it. If the hub provably has not restarted since then, its report wins at once, with no warning; if nothing can be proved, its report wins after 210 seconds and a warning lists the zone. Either way a lamp that is still on can be shown off, and nothing is sent for it. Turn it on and then off from Home Assistant, or use the wall switch.
+- **After a Home Assistant restart (or a reload of the integration) the hub's report is used as it is**: nothing is remembered from before. If the hub restarted meanwhile, lamps that are still on are shown off, and an off from Home Assistant does not reach them. Turn them on and then off from Home Assistant, or use the wall switch, to bring the hub back in step.
+
+### Where to see it
+
+The hub device has a diagnostic sensor, **Last restart**: when the hub's current boot started, as estimated from the hub's clock or from its first clock sync after the boot (within about a minute when that sync came from the hub's fallback time source, which has no seconds). It is unknown until the hub has sent one of them; when the hub's clock is synced, that is its first diagnostics broadcast after Home Assistant starts, up to a minute later. After a restart it keeps showing the previous boot until the restart is proven (the verdict: with internet, usually 2 to 3 minutes after the restart), then shows the new boot. After a restart announced before the drop, on a hub whose clock is synced, it is unknown until the new boot's first diagnostics broadcast. Its attributes:
+
+| Attribute | Meaning |
+|-----------|---------|
+| `verdict` | Last verdict after a reconnection: `rebooted`, `not_rebooted` or `unknown` |
+| `tier` | The tier that decided (none for "unknown" at the 210-second limit) |
+| `detected_at` | When the verdict was reached |
+| `reasserted_zones` | The lights re-asserted after the last detected restart |
+| `failed_reasserts` | The lights whose re-assert failed or was not confirmed |
+
+The integration's diagnostics download (**⋮** → **Download diagnostics** on the integration) includes the same information.
+
+The log lines, from the `custom_components.legrand_rflc` loggers (`<host>` is the hub's address):
+
+| Level | Message |
+|-------|---------|
+| INFO | `<host>: reconnection verdict: rebooted (tier R3)` |
+| WARNING | `<host>: the hub restarted (tier R3) and forgot the zone states; re-asserted: light.hall, light.lounge; failed: none` |
+| WARNING | `<host>: the hub restarted (tier R2) and forgot the zone states; re-asserted: light.lounge; failed: none; not reported: light.hall` (light.hall never answered the refresh) |
+| WARNING | `light.lounge: re-assert failed: no confirmation from the hub within 10.0 s` |
+| WARNING | `<host>: cannot tell whether the hub restarted (no proof within 210.0 s); its report wins, nothing is re-asserted; shown as reported: light.hall` |
+| WARNING | `<host>: the hub had restarted (tier R3, proof after the 210.0 s limit); nothing was re-asserted. Shown off at the limit and maybe still on: light.hall` |
+| WARNING | `<host>: cannot tell whether the hub restarted since the connection that last showed these zones (no proof within 210.0 s); its report wins, nothing is re-asserted; shown as reported: light.porch` |
+| WARNING | `light.hall: the hub did not show the light on within 10.0 s; sending the off anyway` |
+| WARNING | `<host>: hub watchdog: task 15 (cloud MQTT task) stalled, the hub is restarting` (task 16 is the cloud REST task) |
+| WARNING | `<host>: hub system restart: the hub is restarting` |
+| WARNING | `<host>: hub firmware install returned code 0, the hub is restarting` |
+| WARNING | `<host>: hub restart timer failed, the hub is forcing a restart` |
+| WARNING | `no frame from the hub for 20.0 s (read timeout)` |
+| WARNING | `<host>: no report from the hub for zones [3] after 20.0 s` |
+
+The hub's other debug messages, such as the watchdog's "All task counters are normal", are logged at DEBUG.
+
+---
+
 ## Finding Your Hub's IP Address
 
 The LC7001 connects to your network via Ethernet. Here are some ways to find its IP:
@@ -255,7 +367,7 @@ This integration builds on the work of several contributors:
 
 This fork:
 
-- **[@lurisin](https://github.com/lurisin)** — All On / All Off actions, command timeout, standard light icons
+- **[@lurisin](https://github.com/lurisin)** — All On / All Off actions, command timeout, standard light icons, reconnection and hub restart handling
 
 ## License
 

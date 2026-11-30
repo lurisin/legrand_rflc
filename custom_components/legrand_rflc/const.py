@@ -3,16 +3,40 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
 from homeassistant.config_entries import ConfigEntry
 
 from .hub import Hub
 
+if TYPE_CHECKING:
+    from .reconcile import Reconciler
+
 DOMAIN: Final = "legrand_rflc"
 
 # Seconds to wait for the hub to reply to a command.
 COMMAND_TIMEOUT: Final = 5.0
+
+# Seconds to wait for the zone reports of a refresh after (re)authentication
+# before asking again for the missing zones, and again before giving up.
+REFRESH_RETRY: Final = 10.0
+
+# Seconds after a re-authentication within which the Reconciler must tell
+# whether the hub restarted; after that the hub's report wins ("unknown").
+# With a working time sync the boot's clock is already synced, so the first
+# proof is the first BroadcastDiagnostics: 61-120 s after the hub's timer
+# task starts, more when a tick first tries to sync (Sources/Event_Task.c:
+# 572-587, 642-643, 2562-2565). The cap must stay well above two minutes.
+# An unsynced hub makes up to 4 sync tries before each tick's broadcasts,
+# each resolving the time servers' names up to 3 times (Sources/
+# Event_Task.c:578, Includes/defines.h:325); when those get no answer the
+# first counters (R4) can come after the cap, and the verdict is "unknown".
+VERDICT_CAP: Final = 210.0
+
+# Seconds to wait for the hub to show a zone on (Power true) after a
+# SetZoneProperties Power true: the re-assert after a restart, and step 1 of
+# an off sent as on-then-off.
+REASSERT_CONFIRM: Final = 10.0
 
 
 @dataclass
@@ -20,6 +44,7 @@ class LegrandRFLCData:
     """Runtime data for the Legrand RFLC integration."""
 
     hub: Hub
+    reconciler: Reconciler
 
 
 type LegrandRFLCConfigEntry = ConfigEntry[LegrandRFLCData]

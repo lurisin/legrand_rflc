@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import gc
 import json
 from collections.abc import Mapping
 from pathlib import Path
@@ -22,6 +24,7 @@ from homeassistant.const import (
     SERVICE_TURN_ON,
     STATE_OFF,
     STATE_ON,
+    STATE_UNAVAILABLE,
 )
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
@@ -33,7 +36,13 @@ from custom_components.legrand_rflc.hub import Composer
 
 LIGHT_PATCH = "custom_components.legrand_rflc.light"
 
-from .conftest import MOCK_HOST, NO_REPLY, MockHub
+from .conftest import (
+    DEFAULT_ZONES,
+    MOCK_HOST,
+    NO_REPLY,
+    MockHub,
+    async_setup_with_hub,
+)
 
 
 @pytest.fixture
@@ -283,3 +292,183 @@ async def test_brightness_normalization() -> None:
     assert _Dimmer._from_ha(255) == 100
     # HA 127 → LC7001 49 (truncation)
     assert _Dimmer._from_ha(127) == 49
+
+
+# ---- Commands and the connection ----
+
+
+def _entity(hass: HomeAssistant, entity_id: str) -> Any:
+    return hass.data["light"].get_entity(entity_id)
+
+
+async def test_command_while_disconnected_fails_at_once(
+    hass: HomeAssistant, setup_lights: MockHub
+) -> None:
+    """handle_send raises NotConnectedError: a translated error, no handler."""
+    hub = setup_lights
+    hub.connected = False  # still flagged authenticated: handle_send refuses
+
+    with pytest.raises(HomeAssistantError) as exc_info:
+        await _entity(hass, "light.kitchen").async_turn_on()
+
+    assert exc_info.value.translation_key == "not_connected"
+    assert exc_info.value.translation_placeholders == {"entity": "light.kitchen"}
+    assert hub.pending_replies() == []
+
+
+async def test_command_before_authentication_fails_at_once(
+    hass: HomeAssistant, setup_lights: MockHub
+) -> None:
+    """Connected but not authenticated: nothing is sent."""
+    hub = setup_lights
+    hub.authenticated = False
+    hub.sent.clear()
+
+    with pytest.raises(HomeAssistantError) as exc_info:
+        await _entity(hass, "light.living_room").async_turn_off()
+
+    assert exc_info.value.translation_key == "not_connected"
+    assert hub.sent == []
+
+
+async def test_command_timeout_leaves_no_reply_handler(
+    hass: HomeAssistant, setup_lights: MockHub
+) -> None:
+    """After COMMAND_TIMEOUT the reply handler is removed (cancel())."""
+    hub = setup_lights
+    hub._set_zone_response = NO_REPLY
+
+    with (
+        patch(f"{LIGHT_PATCH}.COMMAND_TIMEOUT", 0.01),
+        pytest.raises(HomeAssistantError, match="in time"),
+    ):
+        await _entity(hass, "light.kitchen").async_turn_on()
+
+    assert hub.pending_replies() == []
+
+
+async def test_command_in_flight_fails_on_disconnect(
+    hass: HomeAssistant, setup_lights: MockHub
+) -> None:
+    """A command waiting for its reply fails when the connection drops."""
+    hub = setup_lights
+    hub._set_zone_response = NO_REPLY
+    command = asyncio.create_task(_entity(hass, "light.kitchen").async_turn_on())
+    while not hub.pending_replies():
+        await asyncio.sleep(0)
+    await asyncio.sleep(0)
+
+    await hub.disconnect()
+
+    with pytest.raises(HomeAssistantError) as exc_info:
+        await asyncio.wait_for(command, 1.0)
+    assert exc_info.value.translation_key == "not_connected"
+    assert hass.states.get("light.kitchen").state == STATE_UNAVAILABLE
+
+
+async def test_command_failing_after_disconnect_leaves_nothing_unretrieved(
+    hass: HomeAssistant,
+    setup_lights: MockHub,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A send that raises after the disconnect handler failed the command.
+
+    The disconnect fails the command's future while handle_send() is still
+    running; handle_send() then raises. The command reports not_connected
+    and the future's own exception is retrieved, not logged by asyncio.
+    """
+    hub = setup_lights
+    respond = hub._respond
+
+    async def drop_then_fail(_id: int, message: dict) -> None:
+        if message.get(hub.SERVICE) == "SetZoneProperties":
+            await hub.disconnect()
+            raise ConnectionResetError("Connection lost")
+        await respond(_id, message)
+
+    hub._respond = drop_then_fail
+
+    with pytest.raises(HomeAssistantError) as exc_info:
+        await _entity(hass, "light.kitchen").async_turn_on()
+    translation_key = exc_info.value.translation_key
+    # Its traceback keeps the command's frame, and so the future, alive.
+    del exc_info
+    gc.collect()
+
+    assert translation_key == "not_connected"
+    assert "exception was never retrieved" not in caplog.text
+
+
+# ---- Zone reports ----
+
+
+async def test_zone_report_applies_success_only(
+    hass: HomeAssistant, setup_lights: MockHub
+) -> None:
+    """A report for the zone is applied, unless its Status is not Success."""
+    hub = setup_lights
+    event = f"{hub.EVENT_REPORT_ZONE_PROPERTIES}:1"
+    report = {
+        "ID": 99,
+        hub.SERVICE: "ReportZoneProperties",
+        hub.ZID: 1,
+        hub.PROPERTY_LIST: {hub.POWER: True},
+    }
+
+    await hub.emit(event, {**report, "Status": "Error", "ErrorText": "busy"})
+    assert hass.states.get("light.kitchen").state == STATE_OFF
+
+    await hub.emit(event, {**report, "Status": "Success"})
+    assert hass.states.get("light.kitchen").state == STATE_ON
+
+
+async def test_refresh_after_reauthentication(
+    hass: HomeAssistant, setup_lights: MockHub
+) -> None:
+    """On re-authentication every zone is asked for and its report applied."""
+    hub = setup_lights
+    await hub.disconnect()
+    assert hass.states.get("light.kitchen").state == STATE_UNAVAILABLE
+    hub._zones[1]["properties"][hub.POWER] = True  # wall switch meanwhile
+    hub.sent_plain.clear()
+
+    hub.connected = True
+    hub.authenticated = True
+    await hub.emit(hub.EVENT_AUTHENTICATED, MOCK_HOST)
+    await hass.async_block_till_done()
+    for _ in range(10):  # the refresh runs in a background task
+        await asyncio.sleep(0)
+
+    reports = [
+        message[hub.ZID]
+        for message in hub.sent_plain
+        if message[hub.SERVICE] == "ReportZoneProperties"
+    ]
+    assert sorted(reports) == [0, 1]
+    assert hass.states.get("light.kitchen").state == STATE_ON
+    assert hass.states.get("light.living_room").state == STATE_ON
+
+
+async def test_setup_logs_zone_error_reply(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An error reply while listing the zones is logged; the others load."""
+    hub = MockHub(zones=list(DEFAULT_ZONES))
+    receive = hub.receive
+
+    async def with_unknown_zone(message: dict) -> None:
+        if message.get(hub.SERVICE) == "ListZones":
+            zone_list = [*message[hub.ZONE_LIST], {hub.ZID: 9}]
+            message = {**message, hub.ZONE_LIST: zone_list}
+        await receive(message)
+
+    hub.receive = with_unknown_zone
+    await async_setup_with_hub(hass, mock_config_entry, hub)
+
+    assert hass.states.get("light.living_room") is not None
+    assert hass.states.get("light.kitchen") is not None
+    assert f"{MOCK_HOST}: cannot read a zone's properties: Zone not found" in (
+        caplog.text
+    )

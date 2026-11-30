@@ -80,6 +80,9 @@
             },
             "auth_exempt": {
                 "name": "Password exempt"
+            },
+            "last_restart": {
+                "name": "Last restart"
             }
         }
     },
@@ -93,6 +96,9 @@
         "command_timeout": {
             "message": "The hub did not confirm the command for {entity} in time"
         },
+        "not_connected": {
+            "message": "Cannot control {entity}: the hub is not connected"
+        },
         "no_hub_available": {
             "message": "No Legrand LC7001 hub is connected and authenticated"
         },
@@ -101,6 +107,9 @@
         },
         "ramp_all_timeout": {
             "message": "The hub at {host} did not confirm the command in time"
+        },
+        "ramp_all_not_connected": {
+            "message": "The hub at {host} is not connected"
         }
     },
     "services": {

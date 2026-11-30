@@ -3,6 +3,32 @@
 # License: MIT (https://github.com/rtyle/lc7001/blob/master/LICENSE)
 # Modifications: redact key material (Keys property, challenge responses)
 #   from log output; add compose_trigger_ramp_all;
+#   add NotConnectedError: _Sender.send() raises it when not connected
+#   instead of logging a warning and returning (the unsent message is
+#   logged at DEBUG);
+#   Emitter.handle_send() raises it before registering anything, removes its
+#   reply handler if send() raises, and returns a cancel() callable: the
+#   new _EventEmitter._Once.cancel(), which unregisters the handler;
+#   Connector.loop drops the pending reply handlers (ID:<n>, n >= 1) when a
+#   connection ends, with the new Emitter._drop_replies(), without calling
+#   them, before EVENT_DISCONNECTED;
+#   Connector.loop resets the authenticated flag when a connection ends,
+#   without emitting EVENT_UNAUTHENTICATED;
+#   _EventEmitter._emit logs an Exception raised by a handler and goes on
+#   with the next handler (an OSError at WARNING without a traceback, any
+#   other Exception with one; BaseException, such as _Result, still
+#   propagates), so a failing handler no longer ends loop();
+#   Connector.loop emits EVENT_CONNECTED inside the try whose finally emits
+#   EVENT_DISCONNECTED;
+#   Connector.loop catches TimeoutError before OSError (it is a subclass),
+#   logs it as a read timeout or an authentication timeout (a socket
+#   ETIMEDOUT, which has an errno, as an OSError), removes the unreachable
+#   except asyncio.TimeoutError branch, and logs connect errors with host
+#   and port;
+#   correct the AppContextId comment;
+#   Receiver.unwrap logs and ignores a frame whose JSON is not an object
+#   (the [SETKEY] padding decodes as an integer, and receive() raised
+#   TypeError, which ended loop());
 #   otherwise vendored as-is to resolve PyPI install failures
 
 """asyncio (aio) Legrand Adorne LC7001 Hub interface.
@@ -39,6 +65,10 @@ def _redact_frame(frame: bytes) -> str:
     return redacted.decode(errors="replace")
 
 
+class NotConnectedError(ConnectionError):
+    """A message cannot be sent: there is no connection to the hub."""
+
+
 def hash_password(data: bytes) -> bytes:
     """Return a hash of data for turning a password into a key."""
     digest = hashes.Hash(hashes.MD5())
@@ -50,7 +80,7 @@ class Composer:
     """Composer of messages."""
 
     # message keys
-    APP_CONTEXT_ID: Final = "AppContextId"  # echoed in reply
+    APP_CONTEXT_ID: Final = "AppContextId"  # echoed in broadcasts, not replies
     _ID: Final = "ID"  # echoed in reply
     PROPERTY_LIST: Final = "PropertyList"
     SCENE_LIST: Final = "SceneList"
@@ -273,15 +303,17 @@ class _Sender(Composer):
         return message
 
     async def send(self, message: MutableMapping[str, Any]):
-        """Send a composed message with the next ID."""
+        """Send a composed message with the next ID.
+
+        Raise NotConnectedError if there is no connection."""
         writer = self._writer
         if writer is None:
-            _logger.warning("\t! %s", self._redact(message))
-        else:
-            self._id += 1
-            writer.write(self.wrap(self._id, message))
-            await writer.drain()
-            _logger.debug("\t< %s", self._redact(message))
+            _logger.debug("\t! %s", self._redact(message))
+            raise NotConnectedError("not connected to the hub")
+        self._id += 1
+        writer.write(self.wrap(self._id, message))
+        await writer.drain()
+        _logger.debug("\t< %s", self._redact(message))
 
 
 class _Inner:  # pylint: disable=too-few-public-methods
@@ -366,6 +398,14 @@ class Receiver(_Sender):
                 "except json.JSONDecodeError: %s %s", error, _redact_frame(frame)
             )
         else:
+            if not isinstance(message, dict):
+                # receive() reads keys: an integer, such as the [SETKEY]
+                # padding, would raise TypeError and end loop().
+                _logger.warning(
+                    "ignoring a frame that is not a JSON object: %s",
+                    _redact_frame(frame),
+                )
+                return
             await self.receive(message)
 
     async def session(self):
@@ -387,6 +427,11 @@ class _EventEmitter:
             self.outer().off(self._name, self._forward)
             if len(event) != 1 or event[0] is not self.NOTHING:
                 await self._handler(*event)
+
+        def cancel(self) -> None:
+            """Unregister, if the event was not emitted yet; never raises."""
+            with contextlib.suppress(ValueError):
+                self.outer().off(self._name, self._forward)
 
         def __init__(
             self, outer, name: str, handler: collections.abc.Awaitable
@@ -425,12 +470,27 @@ class _EventEmitter:
         return self
 
     async def _emit(self, name: str, *event):
-        """Emit *event to all handlers for name."""
+        """Emit *event to all handlers for name.
+
+        An Exception raised by a handler is logged and the next handler
+        runs; it never reaches the caller (the frame reader). A
+        BaseException that is not an Exception (such as _Result, a
+        CancelledError) propagates."""
         if name in self._handlers:
             # iterate over a copy so that a handler may change the handlers
             handlers = self._handlers[name].copy()
             for handler in handlers:
-                await handler(*event)
+                try:
+                    await handler(*event)
+                except OSError as error:
+                    _logger.warning(
+                        "handler for %s failed: %s: %s",
+                        name,
+                        type(error).__name__,
+                        error,
+                    )
+                except Exception:  # pylint: disable=broad-except
+                    _logger.exception("handler for %s failed", name)
         return self
 
 
@@ -501,10 +561,38 @@ class Emitter(Receiver, _EventEmitter):
 
     async def handle_send(
         self, handler: collections.abc.Awaitable, message: MutableMapping
-    ):
-        """Handle the response from the message we will send."""
-        self.once(f"{self._ID}:{self._id + 1}", handler)
-        await self.send(message)
+    ) -> collections.abc.Callable[[], None]:
+        """Send message; pass the reply to it (and only that) to handler.
+
+        Raise NotConnectedError, with nothing registered, if not connected.
+        If send() raises, handler is unregistered and the error re-raised.
+        Return cancel(): it unregisters handler if the reply has not been
+        received yet. Call it when no longer waiting (timeout, cancellation);
+        it is idempotent and never raises. Pending handlers are also dropped,
+        without being called, when the connection ends (_drop_replies)."""
+        if self._writer is None:
+            _logger.debug("\t! %s", self._redact(message))
+            raise NotConnectedError("not connected to the hub")
+        # No await between registering and send() taking the ID.
+        once = self._Once(self, f"{self._ID}:{self._id + 1}", handler)
+        try:
+            await self.send(message)
+        except BaseException:
+            once.cancel()
+            raise
+        return once.cancel
+
+    def _drop_replies(self):
+        """Drop every handler waiting for a reply (ID:<n>, n >= 1).
+
+        Called when the connection ends: the hub replies only on the
+        connection that carried the request, so these replies cannot arrive.
+        The handlers are not called: a made-up reply would be taken for the
+        hub's, and some handlers raise (_Result) on any reply."""
+        for name in list(self._handlers):
+            prefix, _, number = name.partition(":")
+            if prefix == self._ID and number.isdigit() and int(number) >= 1:
+                del self._handlers[name]
 
     def __init__(self, read_timeout: float = Receiver.READ_TIMEOUT):
         Receiver.__init__(self, read_timeout)
@@ -750,23 +838,38 @@ class Connector(Authenticator):
                         # connection success, will be closed with context exit
                         count = 0
                         self._reader, self._writer = connection
-                        await self._emit(self.EVENT_CONNECTED)
                         try:
+                            await self._emit(self.EVENT_CONNECTED)
                             return await self.session()
+                        except TimeoutError as error:
+                            # before OSError: TimeoutError is an OSError
+                            if error.errno is not None:
+                                # from the socket (ETIMEDOUT), not wait_for
+                                _logger.warning("OSError %s", error)
+                            elif self._authenticated:
+                                _logger.warning(
+                                    "no frame from the hub for %s s (read timeout)",
+                                    self._read_timeout,
+                                )
+                            else:
+                                _logger.warning("timeout during authentication")
                         except EOFError:
                             _logger.warning("EOFError")
                         except OSError as error:
                             _logger.warning("OSError %s", error)
-                        except asyncio.TimeoutError:
-                            _logger.warning("asyncio.TimeoutError")
                         finally:
                             self._reader, self._writer = None, None
+                            # the next connection must authenticate again
+                            self._authenticated = False
+                            self._drop_replies()
                             await self._emit(self.EVENT_DISCONNECTED)
                 except OSError as error:
                     # connection error
                     if self._loop_timeout < 0:
                         raise
-                    _logger.warning("OSError %s", error)
+                    _logger.warning(
+                        "cannot connect to %s:%s: %s", self._host, self._port, error
+                    )
                     # reconnect after exponential backoff
                     await asyncio.sleep(min(2 ** count, self._loop_timeout))
                     count += 1

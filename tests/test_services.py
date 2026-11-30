@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 from unittest.mock import patch
 
 import pytest
@@ -14,6 +15,7 @@ from homeassistant.setup import async_setup_component
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.legrand_rflc.const import DOMAIN
+from custom_components.legrand_rflc.hub import NotConnectedError
 
 from .conftest import NO_REPLY, MockHub, async_setup_with_hub, make_zone
 
@@ -273,3 +275,45 @@ async def test_failing_hub_does_not_stop_the_others(
     await hass.async_block_till_done()
 
     assert hass.states.get("light.garage").state == STATE_OFF
+
+
+# ---- The handle_send contract ----
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        NotConnectedError("not connected"),
+        # What a failed recv stores and drain() raises; not a ConnectionError.
+        OSError(errno.EHOSTUNREACH, "No route to host"),
+    ],
+    ids=["not-connected", "socket-error"],
+)
+async def test_hub_lost_before_send_raises(
+    hass: HomeAssistant, setup_integration: MockHub, error: OSError
+) -> None:
+    """A hub that disconnects just before the send fails at once."""
+    hub = setup_integration
+    with patch.object(hub, "handle_send", side_effect=error):
+        with pytest.raises(HomeAssistantError) as exc_info:
+            await hass.services.async_call(DOMAIN, "all_off", blocking=True)
+
+    assert not isinstance(exc_info.value, ServiceValidationError)
+    assert exc_info.value.translation_key == "ramp_all_not_connected"
+    assert exc_info.value.translation_placeholders == {"host": hub.host()}
+
+
+async def test_timeout_leaves_no_reply_handler(
+    hass: HomeAssistant, setup_integration: MockHub
+) -> None:
+    """After the timeout the reply handler is removed (cancel())."""
+    hub = setup_integration
+    hub._ramp_all_response = NO_REPLY
+
+    with (
+        patch(f"{SERVICES_PATCH}.COMMAND_TIMEOUT", 0.01),
+        pytest.raises(HomeAssistantError, match="in time"),
+    ):
+        await hass.services.async_call(DOMAIN, "all_off", blocking=True)
+
+    assert hub.pending_replies() == []
