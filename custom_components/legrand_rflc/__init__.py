@@ -109,7 +109,10 @@ async def async_setup_entry(
         nonlocal platforms_setup
         if not platforms_setup:
             platforms_setup = True
-            await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+            try:
+                await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+            finally:
+                reconciler.platforms_forwarded()
 
     async def on_unauthenticated(*_args: object) -> None:
         entry.async_start_reauth(hass)

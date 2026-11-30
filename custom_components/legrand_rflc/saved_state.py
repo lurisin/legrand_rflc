@@ -40,6 +40,13 @@ STORAGE_MINOR_VERSION: Final = 1
 _MIN_LEVEL: Final = 1
 _MAX_LEVEL: Final = 100
 
+# The span of a plausible effective GMT offset (Sources/Event_Task.c:
+# 2440-2499 keeps it within a day), and of a saved time: any value outside
+# them is not what this module wrote.
+_MAX_TZ: Final = 86400
+_MIN_YEAR: Final = 2000
+_MAX_YEAR: Final = 2200
+
 _INT_FIELDS: Final = (
     "current_time",
     "effective_tz",
@@ -113,6 +120,24 @@ def marker_to_dict(
     }
 
 
+def _time(value: Any, what: str) -> datetime:
+    """A time saved by this module: ISO 8601, with an offset."""
+    if not isinstance(value, str):
+        raise InvalidSavedState(f"{what} is not a time")
+    try:
+        parsed = dt_util.parse_datetime(value)
+    except (ValueError, OverflowError) as err:
+        # parse_datetime's fallback raises for an impossible date.
+        raise InvalidSavedState(f"{what} is not a time") from err
+    if (
+        parsed is None
+        or parsed.tzinfo is None
+        or not _MIN_YEAR <= parsed.year < _MAX_YEAR
+    ):
+        raise InvalidSavedState(f"{what} is not a time")
+    return parsed
+
+
 def _int_or_none(data: Mapping[str, Any], key: str) -> int | None:
     value = data.get(key)
     if value is None:
@@ -130,8 +155,12 @@ def marker_from_dict(
     The reception time of current_time comes back on this process's
     monotonic clock, through HA's wall clock: if that clock moved
     differently from real time since the save (no RTC and no time sync
-    after a power cut), the seeded-clock tier (R2) sees the difference, and
-    tolerates up to reboot.SEEDED_SLACK.
+    after a power cut), the seeded-clock tier (R2) sees the difference. A
+    clock ahead only lengthens the time since; one behind is tolerated up
+    to reboot.SEEDED_SLACK before the hub's first DST check, and, in
+    standard time, only up to CLOCK_TOLERANCE plus the time from the
+    reading to the hub's boot after it (the check moves the seeded clock
+    an hour forward).
     """
     if data is None:
         return None
@@ -148,12 +177,16 @@ def marker_from_dict(
         value = values[key]
         if value is not None and not 0 <= value < reboot.COUNTER_LIMIT:
             raise InvalidSavedState(f"hub.{key} is out of range")
+    # CurrentTime is the MQX clock (32 bits) less the offset.
+    if (ct := values["current_time"]) is not None and not (
+        -_MAX_TZ <= ct < reboot.COUNTER_LIMIT + _MAX_TZ
+    ):
+        raise InvalidSavedState("hub.current_time is out of range")
+    if (tz := values["effective_tz"]) is not None and not -_MAX_TZ <= tz <= _MAX_TZ:
+        raise InvalidSavedState("hub.effective_tz is out of range")
     monotonic: float | None = None
     if (received := data.get("current_time_received")) is not None:
-        if not isinstance(received, str) or (
-            parsed := dt_util.parse_datetime(received)
-        ) is None:
-            raise InvalidSavedState("hub.current_time_received is not a time")
+        parsed = _time(received, "hub.current_time_received")
         monotonic = now_monotonic - (now_utc - parsed).total_seconds()
     marker = reboot.Marker(
         mcuid=mcuid or None,
@@ -240,10 +273,7 @@ def parse(
         raise InvalidSavedState("the data is not an object")
     saved_at: datetime | None = None
     if (raw_saved_at := data.get("saved_at")) is not None:
-        if not isinstance(raw_saved_at, str) or (
-            saved_at := dt_util.parse_datetime(raw_saved_at)
-        ) is None:
-            raise InvalidSavedState("saved_at is not a time")
+        saved_at = _time(raw_saved_at, "saved_at")
     return SavedState(
         marker=marker_from_dict(data.get("hub"), now_utc, now_monotonic),
         zones=zones_from_dict(data.get("zones", {})),
@@ -262,9 +292,12 @@ class StateStore:
             storage_key(entry_id),
             minor_version=STORAGE_MINOR_VERSION,
         )
+        self._hass = hass
         # The last data handed to the Store (written, or about to be).
         self.last_saved: dict[str, Any] | None = None
         self._closed = False
+        # Loop time of the first change not written yet.
+        self._pending_since: float | None = None
 
     async def async_load(self, host: str) -> SavedState | None:
         """The saved state, or None if there is none or it cannot be used.
@@ -288,7 +321,7 @@ class StateStore:
             return None
         try:
             return parse(data)
-        except InvalidSavedState as err:
+        except (InvalidSavedState, ValueError, TypeError, OverflowError) as err:
             _LOGGER.warning(
                 "%s: the light states saved before the restart are not "
                 "usable (%s); the hub's report is used as it is",
@@ -297,12 +330,27 @@ class StateStore:
             )
             return None
 
-    def schedule(self, data_func: Callable[[], dict[str, Any]], delay: float) -> None:
-        """Write data_func() after delay seconds (later calls push it back)."""
+    def schedule(
+        self,
+        data_func: Callable[[], dict[str, Any]],
+        delay: float,
+        max_delay: float,
+    ) -> None:
+        """Write data_func() after delay seconds.
+
+        Later calls push the write back, but not beyond max_delay after the
+        first change not written: a burst of changes is saved as it goes.
+        """
         if self._closed:
             return
+        now = self._hass.loop.time()
+        if self._pending_since is None:
+            self._pending_since = now
+        elif now - self._pending_since >= max_delay:
+            delay = 0
 
         def data() -> dict[str, Any]:
+            self._pending_since = None
             self.last_saved = data_func()
             return self.last_saved
 

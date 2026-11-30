@@ -3137,3 +3137,90 @@ async def test_ha_stop_during_a_hold_schedules_nothing(
     assert reconciler._session is None  # noqa: SLF001
     assert reconciler._worker_task is None  # noqa: SLF001
     assert _set_zone_requests(emulated, connection) == []
+
+
+@pytest.mark.parametrize(
+    ("emulator_options", "tier"),
+    [
+        ({"internet": True}, reboot.TIER_FIRST_SYNC),
+        ({"internet": False}, reboot.TIER_COUNTERS),
+    ],
+    ids=["synced-late-R3", "no-internet-late-R4"],
+)
+async def test_late_proof_names_the_lamps_settled_in_the_dropped_session(
+    hass: HomeAssistant,
+    emulated_setup: EmulatedIntegration,
+    caplog: pytest.LogCaptureFixture,
+    emulator_options: dict,
+    tier: str,
+) -> None:
+    """Baseline and a judge both undecided at the cap, then a late proof.
+
+    One WARNING at the cap names the lamps shown as reported, and the late
+    one names them as maybe still on (v1.2.0, HA up throughout).
+    synced-late-R3: the first diagnostics after the restart come after the
+    cap. no-internet-late-R4: the hub never syncs, so R2 cannot decide and
+    the first minute tick, which the firmware sends only after its sync
+    attempts (Sources/Event_Task.c:2608-2632, 572-587), proves the restart
+    late by the counters.
+    """
+    caplog.set_level(logging.INFO, logger=RECONCILE_LOGGER)
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    reconciler = _reconciler(emulated)
+    if emulator_options["internet"]:
+        await _first_session(emulated)
+    else:
+        # A hub that has run for a while: its jansson counters are high, so
+        # the first BroadcastMemory after a restart shows them lower (R4).
+        emulator._allocate(1_000_000)  # noqa: SLF001
+        await emulator.minute()
+        await emulated.wait_until(
+            lambda: reconciler._baseline is not None  # noqa: SLF001
+            and reconciler._baseline.malloc_count is not None,  # noqa: SLF001
+            what="baseline with counters",
+        )
+        assert reconciler._baseline.first_system_time == 0  # noqa: SLF001
+    with patch.object(reconcile_module, "VERDICT_CAP", MEDIUM_CAP):
+        # A plain outage: the next session settles every zone, then drops
+        # before any minute tick.
+        await _outage(emulated)
+        await _wait_zones(emulated, dict.fromkeys(SHOWN, DONE))
+        # The hub restarts meanwhile.
+        connection = await _reconnect_after(emulated, emulator.reboot)
+        await _wait_zones(emulated, dict.fromkeys(ON_ZONES, HELD))
+        session = reconciler._session  # noqa: SLF001
+        assert session is not None
+        assert session.verdict is None
+        for zid in ON_ZONES:
+            judge = session.judges.get(zid)
+            assert judge is not None, zid
+            assert judge.verdict is None, zid
+
+        await emulated.wait_until(
+            lambda: reconciler.restart_info.verdict == reboot.UNKNOWN,
+            3,
+            "unknown at the cap",
+        )
+        await _wait_reconciled(emulated, 3)
+        await emulated.wait_states(dict.fromkeys(SHOWN, STATE_OFF))
+        await emulator.minute()
+        await emulated.wait_until(
+            lambda: reconciler.restart_info.verdict == reboot.REBOOTED,
+            3,
+            "late verdict",
+        )
+
+    assert _set_zone_requests(emulated, connection) == []
+    assert all(emulator.zones[zid].lamp_on for zid in ON_ZONES)
+    info = reconciler.restart_info
+    assert (info.verdict, info.tier) == (reboot.REBOOTED, tier)
+    ids = ", ".join(emulated.entity_id(zid) for zid in ON_ZONES)
+    assert _records(caplog, RECONCILE_LOGGER) == [
+        "127.0.0.1: cannot tell whether the hub restarted (no proof within "
+        f"{MEDIUM_CAP} s); its report wins, nothing is re-asserted; shown as "
+        f"reported: {ids}",
+        f"127.0.0.1: the hub had restarted (tier {tier}, proof after the "
+        f"{MEDIUM_CAP} s limit); nothing was re-asserted. Shown off at the "
+        f"limit and maybe still on: {ids}",
+    ]

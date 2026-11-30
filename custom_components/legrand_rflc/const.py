@@ -50,8 +50,10 @@ REASSERT_CONFIRM: Final = 10.0
 RESTORED_VERDICT_CAP: Final = 1800.0
 
 # Seconds a change of what HA shows waits before it is written to the
-# store; later changes push the write back. A power cut can lose that much.
+# store; later changes push the write back, up to SAVE_MAX_DELAY after the
+# first change not written. A power cut can lose that much.
 SAVE_DELAY: Final = 3.0
+SAVE_MAX_DELAY: Final = 30.0
 
 
 @dataclass

@@ -169,8 +169,64 @@ def test_parse_without_hub() -> None:
         {"zones": {}, "hub": {"malloc_count": -1}},
         {"zones": {}, "hub": {"free_count": 2**32}},
         {"zones": {}, "hub": {"current_time_received": 7}},
+        # Times without an offset, impossible or out of range.
+        {"zones": {}, "hub": {"current_time_received": "2026-11-30T15:00:00"}},
+        {"zones": {}, "hub": {"current_time_received": "2026-02-30T10:00:00+00:00"}},
+        {"zones": {}, "hub": {"current_time_received": "0001-01-01T00:00:00+00:00"}},
+        {"zones": {}, "hub": {"current_time_received": "9999-01-01T00:00:00+00:00"}},
+        {"zones": {}, "saved_at": "2026-02-30T10:00:00+00:00"},
+        {"zones": {}, "saved_at": "2026-11-30T15:00:00"},
+        # Values the hub cannot send.
+        {"zones": {}, "hub": {"effective_tz": 10**14}},
+        {"zones": {}, "hub": {"effective_tz": -86401}},
+        {"zones": {}, "hub": {"current_time": -(10**12)}},
+        {"zones": {}, "hub": {"current_time": 2**40}},
     ],
 )
 def test_parse_rejects_the_wrong_shape(data: Any) -> None:
     with pytest.raises(InvalidSavedState):
         parse(data, NOW, MONOTONIC)
+
+
+def test_a_parsed_marker_gives_a_boot_estimate() -> None:
+    """Whatever parse() accepts can be used: no overflow later."""
+    data = {
+        "zones": {},
+        "hub": {
+            "current_time": reboot.SEEDED_TIME + 60,
+            "current_time_received": "2000-01-01T00:00:00+00:00",
+            "effective_tz": 86400,
+        },
+    }
+    state = parse(data, NOW, MONOTONIC)
+    assert state.marker is not None
+    assert reboot.boot_estimate(state.marker, NOW, MONOTONIC) is not None
+
+
+def test_r2_after_the_dst_hour_tolerates_little() -> None:
+    """Standard time, after the hub's first minute tick: uptime reads 1 h long.
+
+    The seeded date is in DST (Sources/Event_Task.c:2440-2455), so the first
+    checkForDST adds an hour to the clock and to EffectiveTimeZone. R2 then
+    tolerates HA's clock behind by about a minute plus the time from the
+    last save to the cut, not an hour.
+    """
+    data = marker_to_dict(_marker(), NOW, MONOTONIC)
+    # Saved 10 minutes before the cut; the hub has run 120 s since it.
+    gap = 600
+
+    def decide(behind: float) -> str | None:
+        ha_now = NOW + timedelta(seconds=gap + 120 - behind)
+        baseline = marker_from_dict(data, ha_now, 100.0)
+        assert baseline is not None
+        candidate = reboot.Marker(
+            # EffectiveTimeZone after the spring-forward: -18000 + 3600.
+            current_time=reboot.SEEDED_TIME + 120 + 3600 - (-14400),
+            current_time_monotonic=100.0,
+            effective_tz=-14400,
+        )
+        return reboot.decide(baseline, candidate)[1]
+
+    assert decide(0) == reboot.TIER_SEEDED_CLOCK
+    assert decide(gap + 30) == reboot.TIER_SEEDED_CLOCK
+    assert decide(gap + 120) is None

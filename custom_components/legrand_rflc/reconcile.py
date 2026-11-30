@@ -97,8 +97,9 @@ async_add_listener().
 Saved state (saved_state.py)
 ----------------------------
 What HA shows of each zone and the trusted baseline are written to a Store
-(debounced by SAVE_DELAY, and at an unload), so that they survive an HA
-restart or an entry reload. A change is saved when what HA shows changes
+(debounced by SAVE_DELAY, at most SAVE_MAX_DELAY late; at an unload; a
+pending write at HA's stop), so that they survive an HA restart or an
+entry reload. A change is saved when what HA shows changes
 (held zones are shown on), and the baseline when its boot identity changes
 (MCUID, firstSystemTime, announced restart, clock synced or not) or a
 session is reconciled; the counters and clock ride along. A baseline saved
@@ -112,9 +113,17 @@ reports: adopt() is called before each entity is added. A zone saved on
 whose report is the boot default is created as saved (on, at the saved
 level) and held; once its entity is registered, the verdict decides it as
 above ("rebooted" re-asserts it, any other verdict applies the report).
-Every other zone is created as the hub reports it. The session is not
-reconciled before the platform has handled every zone report
-(zones_created), or before the cap.
+Every other zone is created as the hub reports it.
+
+The session is not reconciled before the platform has handled its zone
+reports (zones_created), however late they come: a zone adopted after
+that would be created as reported. The hub answers in request order, so
+the reply to the platform's last request ends it; when that reply (or
+the zone list) is lost, nothing more comes, and VERDICT_CAP without a
+reply for the platform ends it (_async_watch_creation, from the time the
+platforms are set up). A disconnect after an authentication ends it too
+(the platform's missing replies will not come); one before the first
+authentication does not (the platform has not asked yet).
 
 R0, R3 and R4 compare per-boot values of the hub and hold across an HA
 restart. R1 holds as a saved flag (the reset after an announcement is
@@ -124,8 +133,10 @@ wall clock (saved_state.marker_from_dict). While the baseline is the saved
 one and has a firstSystemTime, the cap is RESTORED_VERDICT_CAP instead of
 VERDICT_CAP: R3 decides at the hub's first BroadcastDiagnostics, which a
 hub without internet sends late. A saved baseline that never synced
-(firstSystemTime 0) has the normal cap; "unknown" then lets the reports
-win, as after a reconnection.
+(firstSystemTime 0) has the normal cap: only R4 could decide it, and only
+"rebooted", so a longer wait would hold the zones as long after every
+HA-only restart while the hub has no time sync; "unknown" then lets the
+reports win, as after a reconnection, and a later proof only logs.
 
 The hub's debug frames are logged: a restart announcement (reboot.
 restart_kind) at WARNING, once per kind and connection, every other one
@@ -162,6 +173,7 @@ from .const import (
     REFRESH_RETRY,
     RESTORED_VERDICT_CAP,
     SAVE_DELAY,
+    SAVE_MAX_DELAY,
     VERDICT_CAP,
 )
 from .hub import Hub
@@ -451,7 +463,16 @@ class Reconciler:
         # The light platform creates the entities in the first session;
         # set once it is done (or will not be).
         self._creating = True
-        self._created = asyncio.Event()
+        # Ends the creation if the hub stops answering the platform (see
+        # platforms_forwarded); set at each of its replies.
+        self._creation_task: asyncio.Task[None] | None = None
+        self._creation_progress = asyncio.Event()
+        # The zones the hub listed, and those whose reply the platform got.
+        self._listed: list[int] | None = None
+        self._handled: set[int] = set()
+        # True from the first authentication on: the platforms are set up
+        # then, so a disconnect before it ends no creation.
+        self._authenticated_once = False
         # Entities adopted (adopt()) and not registered yet.
         self._adopting: dict[int, ZoneEntity] = {}
         # Light entities by zone ID.
@@ -478,8 +499,9 @@ class Reconciler:
         self._report: _Report | None = None
         self._sessions = 0
         # After "unknown" at the cap: (old baseline, entity ids whose
-        # report was applied at the cap, the cap) for a late proof.
-        self._late: tuple[reboot.Marker, list[str], float] | None = None
+        # report was applied at the cap, the cap, whether the baseline was
+        # the saved one) for a late proof.
+        self._late: tuple[reboot.Marker, list[str], float, bool] | None = None
         self._restart = RestartInfo()
         self._listeners: list[Callable[[], None]] = []
         # Restart announcements (reboot.restart_kind) logged on this
@@ -639,6 +661,8 @@ class Reconciler:
     @callback
     def zones_listed(self, zids: list[int]) -> None:
         """The hub's zone list: forget the saved zones it no longer has."""
+        self._listed = list(zids)
+        self._creation_progress.set()
         listed = set(zids)
         for zid in list(self._restored_zones):
             if zid not in listed:
@@ -650,14 +674,77 @@ class Reconciler:
             self._schedule_save()
 
     @callback
+    def zone_handled(self, zid: int) -> None:
+        """The light platform got the reply to its request for zone zid."""
+        self._handled.add(zid)
+        self._creation_progress.set()
+
+    @callback
     def zones_created(self) -> None:
-        """The light platform has handled every zone report of its setup."""
-        self._creating = False
-        self._created.set()
-        self._restored_zones.clear()
+        """The light platform has handled the zone reports of its setup.
+
+        After every reply, or after the reply to its last request: the hub
+        answers in request order, so a reply still missing then is lost.
+        """
+        if not self._creating:
+            return
+        self._end_creation()
         if (session := self._session) is not None and session.creating:
             session.creating = False
             self._maybe_reconciled()
+
+    def _end_creation(self) -> None:
+        self._creating = False
+        self._restored_zones.clear()
+        if self._creation_task is not None:
+            if self._creation_task is not asyncio.current_task():
+                self._creation_task.cancel()
+            self._creation_task = None
+
+    @callback
+    def platforms_forwarded(self) -> None:
+        """The platforms are set up (or failed to): watch the light platform.
+
+        A session compared with the saved baseline is not reconciled before
+        the platform has handled its zone reports. If the hub stops
+        answering it (the zone list or the last reply lost, or a platform
+        that never asks), nothing would end that: after VERDICT_CAP without
+        a reply for the platform, it is done.
+        """
+        if (
+            self._creating
+            and self._baseline_saved
+            and not self._shut_down
+            and self._creation_task is None
+        ):
+            self._creation_task = self._create_task(
+                self._async_watch_creation(), "light setup"
+            )
+
+    async def _async_watch_creation(self) -> None:
+        while True:
+            self._creation_progress.clear()
+            try:
+                await asyncio.wait_for(self._creation_progress.wait(), VERDICT_CAP)
+            except TimeoutError:
+                break
+        self._creation_task = None
+        if self._listed is None:
+            _LOGGER.warning(
+                "%s: no zone list from the hub within %s s; no light is created",
+                self._hub.host(),
+                VERDICT_CAP,
+            )
+        else:
+            missing = [zid for zid in self._listed if zid not in self._handled]
+            _LOGGER.warning(
+                "%s: no report from the hub for zones %s within %s s; their "
+                "lights are not created",
+                self._hub.host(),
+                missing,
+                VERDICT_CAP,
+            )
+        self.zones_created()
 
     @callback
     def zone_shown(self, zid: int, zone: SavedZone) -> None:
@@ -954,11 +1041,25 @@ class Reconciler:
 
     def _snapshot(self) -> dict[str, Any]:
         """What the store holds: the baseline and what HA shows."""
-        return snapshot(self._baseline, self._shown)
+        data = snapshot(self._baseline, self._shown)
+        loaded = self._loaded
+        if (
+            self._baseline_saved
+            and loaded is not None
+            and loaded.marker is self._baseline
+            and data["hub"] is not None
+        ):
+            # Its CurrentTime was not received in this process: keep the
+            # reception time as saved, rather than move it by a change of
+            # HA's clock since the load.
+            data["hub"]["current_time_received"] = loaded.raw["hub"].get(
+                "current_time_received"
+            )
+        return data
 
     def _schedule_save(self) -> None:
         if self._store is not None and not self._shut_down:
-            self._store.schedule(self._snapshot, SAVE_DELAY)
+            self._store.schedule(self._snapshot, SAVE_DELAY, SAVE_MAX_DELAY)
 
     def _baseline_changed(self) -> None:
         """Save the baseline if its boot identity changed (see _identity)."""
@@ -991,6 +1092,9 @@ class Reconciler:
         """Cancel the tasks and stop listening to the hub (entry unload)."""
         self._shut_down = True
         self._cancel()
+        if self._creation_task is not None:
+            self._creation_task.cancel()
+            self._creation_task = None
         self._session = None
         self._listeners.clear()
         hub = self._hub
@@ -998,6 +1102,7 @@ class Reconciler:
             (hub.EVENT_AUTHENTICATED, self._on_authenticated),
             (hub.EVENT_DISCONNECTED, self._on_disconnected),
             (hub.EVENT_REPORT_ZONE_PROPERTIES, self._on_zone_report),
+            (hub.EVENT_ZONE_PROPERTIES_CHANGED, self._on_zone_changed),
             (hub.EVENT_BROADCAST, self._on_marker_frame),
             (hub.EVENT_REPORT_SYSTEM_PROPERTIES, self._on_marker_frame),
         ):
@@ -1006,8 +1111,30 @@ class Reconciler:
 
     @callback
     def _on_stop(self, _event: Event) -> None:
-        """HA is stopping: stop as at an unload, and schedule nothing more."""
+        """HA is stopping: stop as at an unload, and schedule nothing more.
+
+        HA does not unload the entry: the Store writes a pending save at
+        its final write. A restart announced in the session is carried into
+        the baseline first, as at a disconnect.
+        """
+        self._carry_announced_restart()
+        self._baseline_changed()
         self.async_shutdown()
+
+    def _carry_announced_restart(self) -> None:
+        """A restart announced in the session also holds for any later one.
+
+        The reset after an announcement is unconditional: any later
+        session is with a new boot, also for the zones settled in an
+        earlier session.
+        """
+        session = self._session
+        if session is None or not session.candidate.announced_restart:
+            return
+        markers = [marker for marker, _number in self._settled.values()]
+        for marker in (self._baseline, *markers):
+            if marker is not None:
+                marker.announced_restart = True
 
     def _cancel(self) -> None:
         current = asyncio.current_task()
@@ -1035,6 +1162,7 @@ class Reconciler:
         self._superseded.clear()
         if self._shut_down:
             return
+        self._authenticated_once = True
         if self._baseline is None:
             # First session: nothing to compare with; trusted at once.
             self._baseline = self._candidate
@@ -1071,15 +1199,8 @@ class Reconciler:
     async def _on_disconnected(self, *_args: object) -> None:
         self._cancel()
         self._superseded.clear()
-        if (session := self._session) is not None:
-            if session.candidate.announced_restart:
-                # The reset after an announcement is unconditional: any
-                # later session is with a new boot, also for the zones
-                # settled in an earlier session.
-                markers = [marker for marker, _number in self._settled.values()]
-                for marker in (self._baseline, *markers):
-                    if marker is not None:
-                        marker.announced_restart = True
+        if self._session is not None:
+            self._carry_announced_restart()
             self._session = None
         # Held zones keep what HA shows; the next session decides again.
         # The zones it settled are judged against it (self._settled), and
@@ -1088,11 +1209,12 @@ class Reconciler:
         self._candidate = reboot.Marker()
         self._late = None
         self._announced.clear()
-        # The light platform's replies of that session will not come.
-        self._creating = False
-        self._created.set()
-        self._restored_zones.clear()
-        self._adopting.clear()
+        if self._authenticated_once and self._creating:
+            # The light platform asked in that session: its missing replies
+            # will not come. Before the first authentication it had not
+            # asked yet, and the saved zones wait for it.
+            self._end_creation()
+            self._adopting.clear()
         self._baseline_changed()
 
     async def _on_zone_report(self, message: Mapping) -> None:
@@ -1239,30 +1361,19 @@ class Reconciler:
         if session is None:
             self._cap_task = None
             return
-        if session.creating:
-            # The light platform's last replies are lost: do not wait.
-            session.creating = False
-            self._creating = False
-            self._created.set()
         # Zones settled in a session that dropped, still undecided.
         applied: list[str] = []
         for judge in session.others:
             if judge.verdict is None:
                 judge.verdict = reboot.UNKNOWN
                 applied += self._decide_held(session, judge, reboot.UNKNOWN)
-        if applied:
-            _LOGGER.warning(
-                "%s: cannot tell whether the hub restarted since the "
-                "connection that last showed these zones (no proof within %s "
-                "s); its report wins, nothing is re-asserted; shown as "
-                "reported: %s",
-                self._hub.host(),
-                VERDICT_CAP,
-                ", ".join(applied),
-            )
-            applied = []
         cap = VERDICT_CAP
+        # Applied above and already logged, for a late proof.
+        logged: list[str] = []
         if session.verdict is None and self._waits_for_first_diagnostics():
+            if applied:
+                self._warn_judges_unknown(applied)
+                logged, applied = applied, []
             held = [
                 (entity.entity_id or f"zone {zid}")
                 for zid in sorted(session.held)
@@ -1287,10 +1398,29 @@ class Reconciler:
         self._cap_task = None
         if session.verdict is None:
             self._decided(
-                session, reboot.UNKNOWN, None, at_cap=True, applied=applied, cap=cap
+                session,
+                reboot.UNKNOWN,
+                None,
+                at_cap=True,
+                applied=applied,
+                logged=logged,
+                cap=cap,
             )
             return
+        if applied:
+            self._warn_judges_unknown(applied)
         self._maybe_reconciled()
+
+    def _warn_judges_unknown(self, applied: list[str]) -> None:
+        _LOGGER.warning(
+            "%s: cannot tell whether the hub restarted since the "
+            "connection that last showed these zones (no proof within %s "
+            "s); its report wins, nothing is re-asserted; shown as "
+            "reported: %s",
+            self._hub.host(),
+            VERDICT_CAP,
+            ", ".join(applied),
+        )
 
     def _decide_held(
         self, session: _Session, judge: _Judge | None, verdict: str
@@ -1399,11 +1529,14 @@ class Reconciler:
         *,
         at_cap: bool = False,
         applied: list[str] | None = None,
+        logged: list[str] | None = None,
         cap: float = VERDICT_CAP,
     ) -> None:
         """The verdict against the baseline.
 
         applied: entity ids already applied at the cap (other judges).
+        logged: the same, but already logged (at VERDICT_CAP, before the
+        wait for RESTORED_VERDICT_CAP).
         cap: the cap that ran out, for at_cap.
         """
         host = self._hub.host()
@@ -1448,13 +1581,18 @@ class Reconciler:
                 ", ".join(applied) or "no zone was waiting",
             )
         if at_cap and self._baseline is not None:
-            self._late = (dataclasses.replace(self._baseline), applied, cap)
+            self._late = (
+                dataclasses.replace(self._baseline),
+                [*(logged or []), *applied],
+                cap,
+                saved,
+            )
         self._maybe_reconciled()
 
     def _evaluate_late(self, marker: reboot.Marker) -> None:
         """After "unknown" at the cap: a proof that comes later sends nothing."""
         assert self._late is not None
-        base, applied, cap = self._late
+        base, applied, cap, saved = self._late
         verdict, tier = reboot.decide(base, marker)
         if verdict is None:
             return
@@ -1470,10 +1608,11 @@ class Reconciler:
         }
         if verdict == reboot.REBOOTED:
             _LOGGER.warning(
-                "%s: the hub had restarted (tier %s, proof after the %s s "
+                "%s: the hub had restarted%s (tier %s, proof after the %s s "
                 "limit); nothing was re-asserted. Shown off at the limit and "
                 "maybe still on: %s",
                 host,
+                _SINCE_SAVED if saved else "",
                 tier,
                 cap,
                 ", ".join(applied) or "no zone",
@@ -1581,16 +1720,6 @@ class Reconciler:
             # disconnect handler cancels it): nothing to log.
             _LOGGER.debug("%s: refresh ended: %s", host, err)
             return
-        if (session := self._session) is not None and session.creating:
-            # The light platform asks for the reports of this session: as
-            # long as the refresh would wait for its own.
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(self._created.wait(), 2 * REFRESH_RETRY)
-            if session.creating:
-                _LOGGER.debug("%s: the zone reports of the setup did not all come", host)
-                session.creating = False
-                self._creating = False
-                self._created.set()
         self._refresh_task = None
         if (session := self._session) is not None:
             session.refresh_done = True

@@ -9,8 +9,11 @@ cut is the same, with the store as the last debounced write left it.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
 import logging
+import socket
+import struct
 from collections.abc import Awaitable, Callable
 from datetime import timedelta
 from typing import Any
@@ -21,6 +24,8 @@ from homeassistant.components.light import ATTR_BRIGHTNESS
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import (
     ATTR_ENTITY_ID,
+    EVENT_HOMEASSISTANT_FINAL_WRITE,
+    EVENT_HOMEASSISTANT_STOP,
     EVENT_STATE_CHANGED,
     SERVICE_TURN_OFF,
     SERVICE_TURN_ON,
@@ -30,8 +35,10 @@ from homeassistant.const import (
 )
 from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import storage
 from homeassistant.util import dt as dt_util
 
+from custom_components.legrand_rflc import light as light_module
 from custom_components.legrand_rflc import reboot
 from custom_components.legrand_rflc import reconcile as reconcile_module
 from custom_components.legrand_rflc import saved_state as saved_state_module
@@ -48,9 +55,16 @@ from .conftest import (
     HUB_LOOP_TIMEOUT,
     HUB_READ_TIMEOUT,
     INIT_PATCH,
+    TIME_SCALE,
     EmulatedIntegration,
 )
-from .lc7001_emulator import DIMMER, SWITCH, EmulatedZone, ReplyRule
+from .lc7001_emulator import (
+    ANNOUNCE_SYSTEM_RESTART,
+    DIMMER,
+    SWITCH,
+    EmulatedZone,
+    ReplyRule,
+)
 
 RECONCILE_LOGGER = "custom_components.legrand_rflc.reconcile"
 SAVED_LOGGER = "custom_components.legrand_rflc.saved_state"
@@ -75,6 +89,7 @@ SHORT_RESTORED_CAP = 30.0
 SAVE_DELAY = 0.02
 OTHER_MCUID = "11111111 22222222 33333333 44444444"
 SINCE_SAVED = " since the state saved before the HA restart or entry reload"
+VERDICT_CAP_DEFAULT = reconcile_module.VERDICT_CAP
 
 
 @pytest.fixture
@@ -805,9 +820,9 @@ async def test_no_proof_until_the_restored_cap_the_hub_wins(
         f"127.0.0.1: cannot tell whether the hub restarted{SINCE_SAVED} (no proof "
         f"within {SHORT_RESTORED_CAP} s); its report wins, nothing is re-asserted; "
         f"shown as reported: {ids}",
-        f"127.0.0.1: the hub had restarted (tier R3, proof after the "
-        f"{SHORT_RESTORED_CAP} s limit); nothing was re-asserted. Shown off at the "
-        f"limit and maybe still on: {ids}",
+        f"127.0.0.1: the hub had restarted{SINCE_SAVED} (tier R3, proof after "
+        f"the {SHORT_RESTORED_CAP} s limit); nothing was re-asserted. Shown off at "
+        f"the limit and maybe still on: {ids}",
     ]
     await _wait_saved(
         hass_storage,
@@ -856,25 +871,20 @@ async def test_baseline_never_synced_unknown_at_the_cap(
 
 
 @pytest.mark.parametrize("emulator_options", [{"internet": False}], ids=["no-internet"])
-async def test_baseline_never_synced_counters_decide(
+async def test_baseline_never_synced_counters_decide_before_the_cap(
     hass: HomeAssistant,
     hass_storage: dict[str, Any],
     emulated_setup: EmulatedIntegration,
     restarter: Restarter,
 ) -> None:
-    """Saved before the hub ever synced: a tick before the cap decides (R4)."""
+    """Saved before the hub ever synced: a tick before the cap decides (R4).
+
+    A hub whose name lookups fail at once ticks every minute even without
+    internet.
+    """
     emulated = emulated_setup
     emulator = emulated.emulator
-    for _ in range(3):
-        await emulator.minute()
-    await _wait_saved(
-        hass_storage,
-        emulated,
-        lambda data: data["hub"] is not None
-        and data["hub"]["malloc_count"]
-        and data["zones"][str(SWITCH_ON)]["on"],
-        "an unsynced baseline saved",
-    )
+    await _unsynced_saved_session(hass_storage, emulated)
     await restarter.stop()
     await emulator.reboot(internet=False)
     assert await restarter.start()
@@ -886,6 +896,71 @@ async def test_baseline_never_synced_counters_decide(
         (SWITCH_ON, {"Power": True}),
         (DIMMER_ON, {"Power": True, "PowerLevel": LEVEL}),
     ]
+
+
+@pytest.mark.parametrize("emulator_options", [{"internet": False}], ids=["no-internet"])
+async def test_baseline_never_synced_tick_after_the_cap_only_warns(
+    hass: HomeAssistant,
+    hass_storage: dict[str, Any],
+    emulated_setup: EmulatedIntegration,
+    restarter: Restarter,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Two power cuts without internet: the saved on does not survive.
+
+    A hub whose name lookups get no answer sends its first minute
+    broadcasts about 16 minutes after its boot, after the cap: "unknown",
+    the reports win, and the late proof (R4) only logs. Only R4 could decide
+    an unsynced baseline, and never "not rebooted", so the cap is not
+    extended (README limit).
+    """
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    await _unsynced_saved_session(hass_storage, emulated)
+    await restarter.stop()
+    await emulator.reboot(internet=False)
+    with patch.object(reconcile_module, "VERDICT_CAP", SHORT_CAP):
+        assert await restarter.start()
+        await emulated.wait_states({SWITCH_ON: STATE_OFF, DIMMER_ON: STATE_OFF})
+        await _wait_reconciled(emulated)
+        await emulator.minute()
+        await emulated.wait_until(
+            lambda: _reconciler(emulated).restart_info.verdict == reboot.REBOOTED,
+            what="late verdict",
+        )
+    assert _set_zone_requests(emulated) == []
+    ids = ", ".join(emulated.entity_id(zid) for zid in ON_ZONES)
+    assert _records(caplog, RECONCILE_LOGGER) == [
+        f"127.0.0.1: cannot tell whether the hub restarted{SINCE_SAVED} (no proof "
+        f"within {SHORT_CAP} s); its report wins, nothing is re-asserted; "
+        f"shown as reported: {ids}",
+        f"127.0.0.1: the hub had restarted{SINCE_SAVED} (tier R4, proof after "
+        f"the {SHORT_CAP} s limit); nothing was re-asserted. Shown off at the "
+        f"limit and maybe still on: {ids}",
+    ]
+
+
+async def _unsynced_saved_session(
+    hass_storage: dict[str, Any], emulated: EmulatedIntegration
+) -> None:
+    """A hub that never synced, with its counters saved after a while.
+
+    It has run for a while: its jansson counters are high, so the first
+    BroadcastMemory after a restart shows them lower (R4).
+    """
+    emulator = emulated.emulator
+    emulator._allocate(1_000_000)  # noqa: SLF001
+    for _ in range(3):
+        await emulator.minute()
+    await _wait_saved(
+        hass_storage,
+        emulated,
+        lambda data: data["hub"] is not None
+        and data["hub"]["first_system_time"] == 0
+        and data["hub"]["malloc_count"]
+        and data["zones"][str(SWITCH_ON)]["on"],
+        "an unsynced baseline saved",
+    )
 
 
 # ---- an entry reload ----
@@ -981,6 +1056,126 @@ async def test_unusable_store_behaves_as_before_with_a_warning(
     assert warnings[0].startswith(
         "127.0.0.1: the light states saved before the restart are not usable ("
     )
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("current_time_received", "2026-11-30T15:00:00"),
+        ("current_time_received", "2026-02-30T10:00:00+00:00"),
+        ("saved_at", "2026-02-30T10:00:00+00:00"),
+        ("effective_tz", 10**14),
+    ],
+    ids=["naive-time", "impossible-date", "impossible-saved-at", "huge-offset"],
+)
+async def test_a_store_value_out_of_range_behaves_as_before_with_a_warning(
+    hass: HomeAssistant,
+    hass_storage: dict[str, Any],
+    emulated_setup: EmulatedIntegration,
+    restarter: Restarter,
+    caplog: pytest.LogCaptureFixture,
+    field: str,
+    value: Any,
+) -> None:
+    """Valid JSON with a value this integration never writes: no setup error."""
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    await _saved_session(hass_storage, emulated)
+    await restarter.stop()
+    data = hass_storage[_key(emulated)]["data"]
+    if field == "saved_at":
+        data["saved_at"] = value
+    else:
+        data["hub"][field] = value
+    if field == "effective_tz":
+        data["hub"]["current_time"] = reboot.SEEDED_TIME + 60
+    await emulator.reboot(internet=False)
+    assert await restarter.start()
+    assert emulated.entry.state is ConfigEntryState.LOADED
+    await emulated.wait_states({SWITCH_ON: STATE_OFF, DIMMER_ON: STATE_OFF})
+    assert _session_zones(emulated) is None
+    warnings = _records(caplog, SAVED_LOGGER)
+    assert len(warnings) == 1
+    assert warnings[0].startswith(
+        "127.0.0.1: the light states saved before the restart are not usable ("
+    )
+
+
+async def test_a_store_that_cannot_be_read_behaves_as_before_with_a_warning(
+    hass: HomeAssistant,
+    hass_storage: dict[str, Any],
+    emulated_setup: EmulatedIntegration,
+    restarter: Restarter,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The load raises (a disk error): v1.2.0 behaviour and a WARNING."""
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    await _saved_session(hass_storage, emulated)
+    await restarter.stop()
+    await emulator.reboot(internet=False)
+
+    class FailingStore(storage.Store):
+        async def async_load(self) -> Any:
+            raise OSError("disk error")
+
+    with patch.object(saved_state_module, "Store", FailingStore):
+        assert await restarter.start()
+    await emulated.wait_states({SWITCH_ON: STATE_OFF, DIMMER_ON: STATE_OFF})
+    assert _session_zones(emulated) is None
+    assert _set_zone_requests(emulated) == []
+    assert _records(caplog, SAVED_LOGGER) == [
+        "127.0.0.1: cannot read the light states saved before the restart "
+        "(disk error); the hub's report is used as it is"
+    ]
+
+
+async def test_a_corrupt_store_file_behaves_as_before(
+    hass: HomeAssistant,
+    hass_storage: dict[str, Any],
+    emulated_setup: EmulatedIntegration,
+    restarter: Restarter,
+    caplog: pytest.LogCaptureFixture,
+    tmp_path: Any,
+) -> None:
+    """A store file that is not JSON: HA moves it aside with its own ERROR.
+
+    The load returns nothing, so the integration behaves as without a
+    store (v1.2.0). The real file path, not the test's in-memory storage.
+    """
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    await _saved_session(hass_storage, emulated)
+    await restarter.stop()
+    del hass_storage[_key(emulated)]
+    await emulator.reboot(internet=False)
+    (tmp_path / ".storage").mkdir()
+    (tmp_path / ".storage" / _key(emulated)).write_text('{"version": 1, "da')
+
+    class FileStore(storage.Store):
+        async def _async_load(self) -> Any:
+            try:
+                return await self._async_load_data()
+            finally:
+                self._load_task = None
+
+    config_dir = hass.config.config_dir
+    hass.config.config_dir = str(tmp_path)
+    try:
+        with patch.object(saved_state_module, "Store", FileStore):
+            assert await restarter.start()
+    finally:
+        hass.config.config_dir = config_dir
+    await emulated.wait_states({SWITCH_ON: STATE_OFF, DIMMER_ON: STATE_OFF})
+    assert _session_zones(emulated) is None
+    assert _set_zone_requests(emulated) == []
+    assert any(
+        record.levelno == logging.ERROR
+        and "Unrecoverable error decoding storage" in record.getMessage()
+        for record in caplog.records
+    )
+    assert _records(caplog, SAVED_LOGGER) == []
+    assert not (tmp_path / ".storage" / _key(emulated)).exists()
 
 
 async def test_zones_the_hub_no_longer_has_are_ignored(
@@ -1108,17 +1303,28 @@ async def test_last_restart_sensor_says_the_saved_state_was_used(
     ]
 
 
+@pytest.mark.parametrize(
+    ("lost", "cap"),
+    [(DIMMER_OFF, None), (SWITCH_OFF, SHORT_CAP), (SWITCH_ON, None)],
+    ids=["middle", "last", "saved-on"],
+)
 async def test_a_lost_setup_report_does_not_block_the_session(
     hass: HomeAssistant,
     hass_storage: dict[str, Any],
     emulated_setup: EmulatedIntegration,
     restarter: Restarter,
+    caplog: pytest.LogCaptureFixture,
+    lost: int,
+    cap: float | None,
 ) -> None:
     """A zone report of the light platform never comes: still reconciled.
 
-    The session waits for the platform's reports as long as a refresh waits
-    for its own (twice REFRESH_RETRY), then settles: the new baseline is
-    saved, so a later restart is not compared with the old boot.
+    The hub answers in request order, so the reply to the platform's last
+    request ends the wait for a lost one before it. The last reply itself
+    lost: VERDICT_CAP without a reply for the platform ends it, with a
+    WARNING. Either way the new baseline is saved, so a later restart is
+    not compared with the old boot. A lost zone gets no light (as in
+    v1.2.0) and keeps what was saved for it.
     """
     emulated = emulated_setup
     emulator = emulated.emulator
@@ -1128,20 +1334,20 @@ async def test_a_lost_setup_report_does_not_block_the_session(
     await emulator.reboot(internet=True)
     rule = emulator.drop_replies(
         lambda _c, request: request.get("Service") == "ReportZoneProperties"
-        and request.get("ZID") == SWITCH_OFF
+        and request.get("ZID") == lost
     )
-    assert await restarter.start(wait=False)
-    await emulated.wait_states({SWITCH_ON: STATE_ON, DIMMER_ON: STATE_ON})
-    assert emulated.state(SWITCH_OFF) is None or emulated.state(
-        SWITCH_OFF
-    ) in (STATE_UNAVAILABLE,)
-    await emulator.minute()
-    await _wait_reconciled(emulated, timeout=5.0)
+    with patch.object(reconcile_module, "VERDICT_CAP", cap or VERDICT_CAP_DEFAULT):
+        assert await restarter.start(wait=False)
+        on_zones = [zid for zid in ON_ZONES if zid != lost]
+        await emulated.wait_states(dict.fromkeys(on_zones, STATE_ON))
+        assert emulated.state(lost) in (None, STATE_UNAVAILABLE)
+        await emulator.minute()
+        await _wait_reconciled(emulated, timeout=5.0)
     rule.active = False
 
     assert _set_zone_requests(emulated) == [
-        (SWITCH_ON, {"Power": True}),
-        (DIMMER_ON, {"Power": True, "PowerLevel": LEVEL}),
+        (zid, {"Power": True, "PowerLevel": LEVEL} if zid == DIMMER_ON else {"Power": True})
+        for zid in on_zones
     ]
     data = await _wait_saved(
         hass_storage,
@@ -1150,5 +1356,367 @@ async def test_a_lost_setup_report_does_not_block_the_session(
         "the new boot saved",
     )
     assert data["hub"]["first_system_time"] == emulator.first_system_time
-    # The zone without a light keeps what was saved for it.
-    assert data["zones"][str(SWITCH_OFF)] == {"on": False, "level": None}
+    assert data["zones"][str(lost)] == saved["data"]["zones"][str(lost)]
+    warnings = _records(caplog, RECONCILE_LOGGER)
+    missing = [
+        message for message in warnings if message.startswith("127.0.0.1: no report")
+    ]
+    if lost == SWITCH_OFF:
+        assert missing == [
+            f"127.0.0.1: no report from the hub for zones [{lost}] within "
+            f"{SHORT_CAP} s; their lights are not created"
+        ]
+    else:
+        assert missing == []
+
+
+async def test_a_lost_zone_list_does_not_block_the_session(
+    hass: HomeAssistant,
+    hass_storage: dict[str, Any],
+    emulated_setup: EmulatedIntegration,
+    restarter: Restarter,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The zone list never comes: no light (as in v1.2.0), still reconciled."""
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    saved = await _saved_session(hass_storage, emulated)
+    await restarter.stop(power_cut={"storage": hass_storage, "stored": saved})
+    await emulator.reboot(internet=True)
+    rule = emulator.drop_replies(
+        lambda _c, request: request.get("Service") == "ListZones"
+    )
+    authenticated = emulated.event_count(Hub.EVENT_AUTHENTICATED)
+    with patch.object(reconcile_module, "VERDICT_CAP", SHORT_CAP):
+        assert await restarter.start(wait=False)
+        await emulated.wait_hub_event(Hub.EVENT_AUTHENTICATED, authenticated + 1)
+        await emulated.wait_until(
+            lambda: not _reconciler(emulated)._creating,  # noqa: SLF001
+            what="the light platform done",
+        )
+        assert _session_zones(emulated) == {}
+        await emulator.minute()
+        await _wait_reconciled(emulated, timeout=5.0)
+    rule.active = False
+    assert all(
+        emulated.state(zid) in (None, STATE_UNAVAILABLE) for zid in emulator.zones
+    )
+    assert _set_zone_requests(emulated) == []
+    assert (
+        f"127.0.0.1: no zone list from the hub within {SHORT_CAP} s; no light is "
+        "created"
+    ) in _records(caplog, RECONCILE_LOGGER)
+    # What HA showed stays saved.
+    data = await _wait_saved(
+        hass_storage,
+        emulated,
+        lambda data: data["hub"]["first_system_time"] == emulator.first_system_time,
+        "the new boot saved",
+    )
+    assert data["zones"] == saved["data"]["zones"]
+
+
+# ---- the hub's first connections after the setup ----
+
+
+class _HeldGreetingRestarter(Restarter):
+    """Hold the greeting of the Hub's connections (not the test connection).
+
+    The Hub is built in async_setup_entry only after the setup's test
+    connection has authenticated and returned, so only its own connections
+    are held.
+    """
+
+    hold = False
+
+    def _make_hub(self, *args: Any, **kwargs: Any) -> Hub:
+        if self.hold:
+            self.emulated.emulator.hold_greeting = True
+        return super()._make_hub(*args, **kwargs)
+
+
+@pytest.mark.parametrize("how", ["eof", "rst", "auth-timeout"])
+async def test_a_drop_before_the_first_authentication_keeps_the_saved_state(
+    hass: HomeAssistant,
+    hass_storage: dict[str, Any],
+    emulated_setup: EmulatedIntegration,
+    how: str,
+) -> None:
+    """The Hub's first connection ends before it authenticates.
+
+    The light platform has not asked for anything yet: the saved zones wait
+    for the next connection, which re-asserts them.
+    eof: the hub closes it; rst: the firmware's abort when no JSON socket
+    slot is free (Sources/Socket_Task.c:2183-2237); auth-timeout: no
+    greeting before the Hub's read timeout.
+    """
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    restarter = _HeldGreetingRestarter(hass, emulated)
+    saved = await _saved_session(hass_storage, emulated)
+    log = StateLog(hass, emulated)
+    await restarter.stop(power_cut={"storage": hass_storage, "stored": saved})
+    await emulator.reboot(internet=False)
+    connections = len(emulator.connections)
+    disconnected = emulated.event_count(Hub.EVENT_DISCONNECTED)
+    authenticated = emulated.event_count(Hub.EVENT_AUTHENTICATED)
+
+    restarter.hold = True
+    assert await restarter.start(wait=False)
+    held = await emulator.wait_connection(connections + 2)
+    if how == "rst":
+        sock = held.writer.get_extra_info("socket")
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    if how in ("eof", "rst"):
+        await emulator.drop(connections + 2)
+    await emulated.wait_hub_event(Hub.EVENT_DISCONNECTED, disconnected + 1)
+    assert emulated.event_count(Hub.EVENT_AUTHENTICATED) == authenticated
+    reconciler = _reconciler(emulated)
+    assert reconciler._creating  # noqa: SLF001
+    assert sorted(reconciler._restored_zones) == sorted(emulator.zones)  # noqa: SLF001
+    emulator.release_greeting()
+
+    await emulated.wait_hub_event(Hub.EVENT_AUTHENTICATED, authenticated + 1)
+    await emulated.wait_states(SHOWN, timeout=3.0)
+    await _wait_reconciled(emulated, timeout=3.0)
+    requests = [
+        request
+        for connection in range(connections + 1, len(emulator.connections) + 1)
+        for request in _set_zone_requests(emulated, connection)
+    ]
+    assert requests == [
+        (SWITCH_ON, {"Power": True}),
+        (DIMMER_ON, {"Power": True, "PowerLevel": LEVEL}),
+    ]
+    for zid in ON_ZONES:
+        assert STATE_OFF not in log.states(zid), log.states(zid)
+        assert emulator.zones[zid].power and emulator.zones[zid].lamp_on
+    await asyncio.sleep(10 * SAVE_DELAY)
+    stored = _stored_zones(hass_storage, emulated)
+    assert stored[str(SWITCH_ON)]["on"] is True
+    assert stored[str(DIMMER_ON)] == {"on": True, "level": LEVEL}
+
+
+# ---- a late light platform ----
+
+
+@pytest.mark.parametrize(
+    ("late", "seconds"),
+    [("hub-replies", 50.0), ("platform-setup", 50.0), ("platform-setup", 220.0)],
+    ids=["hub-replies-50", "platform-setup-50", "platform-setup-220"],
+)
+async def test_late_setup_reports_keep_the_saved_on_zones(
+    hass: HomeAssistant,
+    hass_storage: dict[str, Any],
+    emulated_setup: EmulatedIntegration,
+    restarter: Restarter,
+    late: str,
+    seconds: float,
+) -> None:
+    """The light platform's zone reports come late: still re-asserted.
+
+    R2 decides "rebooted" at once (no internet), long before the reports.
+    hub-replies: the hub holds the replies to ReportZoneProperties.
+    platform-setup: the light platform's setup starts late (a busy HA
+    start), past VERDICT_CAP for 220 s: the session waits for the platform,
+    not for a timer started at the authentication.
+    """
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    saved = await _saved_session(hass_storage, emulated)
+    log = StateLog(hass, emulated)
+    await restarter.stop(power_cut={"storage": hass_storage, "stored": saved})
+    await emulator.reboot(internet=False)
+    connections = len(emulator.connections)
+    authenticated = emulated.event_count(Hub.EVENT_AUTHENTICATED)
+    disconnected = emulated.event_count(Hub.EVENT_DISCONNECTED)
+    rule: ReplyRule | None = None
+    delay: Any = contextlib.nullcontext()
+    if late == "hub-replies":
+        rule = emulator.hold_replies(
+            lambda _c, request: request.get("Service") == "ReportZoneProperties"
+        )
+    else:
+        original = light_module.async_setup_entry
+
+        async def slow_setup(*args: Any) -> None:
+            await asyncio.sleep(seconds * TIME_SCALE)  # the real asyncio
+            await original(*args)
+
+        delay = patch.object(light_module, "async_setup_entry", slow_setup)
+
+    with delay:
+        assert await restarter.start(wait=False)
+        await emulated.wait_hub_event(Hub.EVENT_AUTHENTICATED, authenticated + 1)
+        await asyncio.sleep(seconds * TIME_SCALE)
+        if rule is not None:
+            assert _reconciler(emulated).restart_info.verdict == reboot.REBOOTED
+            assert len(rule.held) == len(emulator.zones)
+            await emulator.release_replies(rule)
+        await emulated.wait_states(SHOWN, timeout=3.0)
+        await _wait_reconciled(emulated, timeout=3.0)
+
+    connection = connections + 2
+    assert len(emulator.connections) == connection
+    assert emulated.event_count(Hub.EVENT_DISCONNECTED) == disconnected
+    assert _set_zone_requests(emulated, connection) == [
+        (SWITCH_ON, {"Power": True}),
+        (DIMMER_ON, {"Power": True, "PowerLevel": LEVEL}),
+    ]
+    for zid in ON_ZONES:
+        assert STATE_OFF not in log.states(zid), log.states(zid)
+        assert emulator.zones[zid].power and emulator.zones[zid].lamp_on
+    await asyncio.sleep(10 * SAVE_DELAY)
+    stored = _stored_zones(hass_storage, emulated)
+    assert stored[str(SWITCH_ON)]["on"] is True
+    assert stored[str(DIMMER_ON)] == {"on": True, "level": LEVEL}
+
+
+# ---- HA's own stop, the reception time, bursts ----
+
+
+async def test_ha_stop_writes_the_last_change_at_the_final_write(
+    hass: HomeAssistant,
+    hass_storage: dict[str, Any],
+    emulated_setup: EmulatedIntegration,
+) -> None:
+    """HA's stop does not unload the entry: the Store's final write saves.
+
+    A restart announced in a session not reconciled yet is carried into
+    the saved baseline, as at a disconnect.
+    """
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    await _saved_session(hass_storage, emulated)
+    authenticated = emulated.event_count(Hub.EVENT_AUTHENTICATED)
+    await emulator.drop()
+    await emulated.wait_hub_event(Hub.EVENT_AUTHENTICATED, authenticated + 1)
+    await emulated.wait_until(
+        lambda: _session_zones(emulated) is not None, what="a new session"
+    )
+    with patch.object(reconcile_module, "SAVE_DELAY", 600.0):
+        await emulator.wall_switch(SWITCH_OFF, True)
+        await emulated.wait_states({SWITCH_OFF: STATE_ON})
+        await emulator.announce_restart(ANNOUNCE_SYSTEM_RESTART)
+        await emulated.wait_until(
+            lambda: _reconciler(emulated)._candidate.announced_restart,  # noqa: SLF001
+            what="the announcement",
+        )
+        assert not _stored_zones(hass_storage, emulated)[str(SWITCH_OFF)]["on"]
+        hass.bus.async_fire(EVENT_HOMEASSISTANT_STOP)
+        await hass.async_block_till_done()
+        hass.bus.async_fire(EVENT_HOMEASSISTANT_FINAL_WRITE)
+        await hass.async_block_till_done()
+    data = _stored(hass_storage, emulated)
+    assert data["zones"][str(SWITCH_OFF)] == {"on": True, "level": None}
+    assert data["hub"]["announced_restart"] is True
+
+
+async def test_the_saved_reception_time_survives_a_clock_change(
+    hass: HomeAssistant,
+    hass_storage: dict[str, Any],
+    emulated_setup: EmulatedIntegration,
+    restarter: Restarter,
+) -> None:
+    """HA's clock is corrected after the load: the saved baseline keeps its time.
+
+    Saved again before the session is reconciled, the baseline is written
+    with the reception time it was loaded with, not one moved by the jump.
+    """
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    saved = await _saved_session(hass_storage, emulated)
+    received = saved["data"]["hub"]["current_time_received"]
+    await restarter.stop(power_cut={"storage": hass_storage, "stored": saved})
+    await emulator.reboot(internet=True)
+    with _skewed_clock(-3000):
+        assert await restarter.start()
+    assert _session_zones(emulated) is not None
+    await emulator.wall_switch(SWITCH_OFF, True)
+    data = await _wait_saved(
+        hass_storage,
+        emulated,
+        lambda data: data["zones"][str(SWITCH_OFF)]["on"],
+        "the change saved",
+    )
+    assert _session_zones(emulated) is not None
+    assert data["hub"]["current_time_received"] == received
+
+
+async def test_a_burst_of_changes_is_saved_as_it_goes(
+    hass: HomeAssistant,
+    hass_storage: dict[str, Any],
+    emulated_setup: EmulatedIntegration,
+) -> None:
+    """Changes closer than SAVE_DELAY do not postpone the write past the max."""
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    await _saved_session(hass_storage, emulated)
+    before = _stored(hass_storage, emulated)["saved_at"]
+    with (
+        patch.object(reconcile_module, "SAVE_DELAY", 0.3),
+        patch.object(reconcile_module, "SAVE_MAX_DELAY", 0.6),
+    ):
+        power = False
+        for _ in range(15):
+            power = not power
+            await emulator.wall_switch(SWITCH_OFF, power)
+            await emulated.wait_states({SWITCH_OFF: STATE_ON if power else STATE_OFF})
+            await asyncio.sleep(0.1)
+        # 1.5 s of changes 0.1 s apart: written during the burst.
+        assert _stored(hass_storage, emulated)["saved_at"] != before
+
+
+async def test_the_late_warning_names_the_zones_of_both_caps(
+    hass: HomeAssistant,
+    hass_storage: dict[str, Any],
+    emulated_setup: EmulatedIntegration,
+    restarter: Restarter,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A restored session drops; in the next, a judge and the baseline wait.
+
+    The zone settled in the dropped session is decided at VERDICT_CAP
+    (logged then), the held saved zones at RESTORED_VERDICT_CAP; a later
+    proof names all of them as maybe still on.
+    """
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    saved = await _saved_session(hass_storage, emulated)
+    await restarter.stop(power_cut={"storage": hass_storage, "stored": saved})
+    await emulator.reboot(internet=True)
+    assert await restarter.start()
+    assert _session_zones(emulated) is not None
+    # Settled in this session, which then drops: the hub restarts again.
+    await emulator.wall_switch(SWITCH_OFF, True)
+    await emulated.wait_states({SWITCH_OFF: STATE_ON})
+    authenticated = emulated.event_count(Hub.EVENT_AUTHENTICATED)
+    with (
+        patch.object(reconcile_module, "VERDICT_CAP", SHORT_CAP),
+        patch.object(reconcile_module, "RESTORED_VERDICT_CAP", SHORT_RESTORED_CAP),
+    ):
+        await emulator.reboot(internet=True)
+        await emulated.wait_hub_event(Hub.EVENT_AUTHENTICATED, authenticated + 1)
+        await emulated.wait_states(
+            {SWITCH_ON: STATE_OFF, DIMMER_ON: STATE_OFF, SWITCH_OFF: STATE_OFF},
+            timeout=5.0,
+        )
+        await _wait_reconciled(emulated)
+        await emulator.minute()
+        await emulated.wait_until(
+            lambda: _reconciler(emulated).restart_info.verdict == reboot.REBOOTED,
+            what="late verdict",
+        )
+    attic = emulated.entity_id(SWITCH_OFF)
+    ids = ", ".join(emulated.entity_id(zid) for zid in ON_ZONES)
+    assert _records(caplog, RECONCILE_LOGGER) == [
+        "127.0.0.1: cannot tell whether the hub restarted since the connection "
+        f"that last showed these zones (no proof within {SHORT_CAP} s); its "
+        f"report wins, nothing is re-asserted; shown as reported: {attic}",
+        f"127.0.0.1: cannot tell whether the hub restarted{SINCE_SAVED} (no proof "
+        f"within {SHORT_RESTORED_CAP} s); its report wins, nothing is "
+        f"re-asserted; shown as reported: {ids}",
+        f"127.0.0.1: the hub had restarted{SINCE_SAVED} (tier R3, proof after "
+        f"the {SHORT_RESTORED_CAP} s limit); nothing was re-asserted. Shown off "
+        f"at the limit and maybe still on: {attic}, {ids}",
+    ]
