@@ -53,6 +53,13 @@ service handler writes TriggerRampAllCommand), an HA command for the
 zone, or a ZonePropertiesChanged for the zone that carries Power (a wall
 switch, another client).
 
+A zone that HA showed on, whose verdict was "rebooted" and that never
+reported in that session (its replies lost) is in doubt once the session
+is reconciled: the hub may believe it off since the boot. Nothing is sent
+for it on its own, but an off from HA stays on-then-off until a hub frame
+shows the zone (a ZonePropertiesChanged with Power, or a report other than
+the boot default).
+
 The hub answers in request order (Sources/Socket_Task.c:3258-3303), so a
 refresh report asked for before an HA command shows the hub before that
 command and arrives before its broadcast. If the command changes the
@@ -332,6 +339,11 @@ class Reconciler:
         # Commands sent while the zone's report was on the way, by zone ID,
         # until a newer frame or the command's end (see zone_report).
         self._superseded: dict[int, _Superseded] = {}
+        # Zones in doubt after a restart (see command()): HA showed them on,
+        # their verdict was "rebooted", and they had not reported when that
+        # session was reconciled. Kept across sessions until a hub frame
+        # shows the zone.
+        self._in_doubt: set[int] = set()
         hub.on(hub.EVENT_AUTHENTICATED, self._on_authenticated)
         hub.on(hub.EVENT_DISCONNECTED, self._on_disconnected)
         hub.on(hub.EVENT_REPORT_ZONE_PROPERTIES, self._on_zone_report)
@@ -423,6 +435,7 @@ class Reconciler:
         self._entities.pop(zid, None)
         self._superseded.pop(zid, None)
         self._settled.pop(zid, None)
+        self._in_doubt.discard(zid)
         self._waiting.discard(zid)
         if not self._waiting:
             self._all_reported.set()
@@ -457,6 +470,12 @@ class Reconciler:
                 # The command may change nothing the hub believes (no
                 # broadcast then): this report is the hub's word.
                 del self._superseded[zid]
+        if zid in self._in_doubt and not (
+            isinstance(properties, Mapping) and entity.is_boot_default(properties)
+        ):
+            # The hub has learned the zone since the restart. A late boot
+            # default report says nothing new.
+            self._in_doubt.discard(zid)
         session = self._session
         if session is None:
             return True
@@ -511,6 +530,7 @@ class Reconciler:
             return
         # Newer than a report kept back by zone_report().
         self._superseded.pop(zid, None)
+        self._in_doubt.discard(zid)
         if session is None:
             return
         self._settle(zid)
@@ -550,8 +570,11 @@ class Reconciler:
         """An HA command for zone zid is about to be sent; it ends a hold.
 
         Return OnThenOff if an off must be sent as on-then-off: the zone is
-        held, its re-assert is queued or in flight, or HA shows it on and
-        it has not reported yet in this unreconciled session. Call
+        held, its re-assert is queued or in flight, HA shows it on and it
+        has not reported yet in this unreconciled session, or it is in
+        doubt after a restart (HA showed it on and it did not report in the
+        session whose verdict for it was "rebooted", until a hub frame
+        shows it). Call
         command_sending() just before each of its messages is written, and
         command_done() when the command ends.
         """
@@ -559,16 +582,18 @@ class Reconciler:
         if superseded is not None and superseded.kept is not None:
             # Kept back for an earlier command: older than this one.
             del self._superseded[zid]
+        # Only a hub frame ends the doubt: a command that fails leaves it.
+        doubt = zid in self._in_doubt
         session = self._session
         if session is None or (state := session.zones.get(zid)) is None:
-            return None
+            return OnThenOff() if off and doubt else None
         if state == _REASSERTING:
             return OnThenOff(session.confirmation) if off else None
         if state == _DONE:
-            return None
+            return OnThenOff() if off and doubt else None
         entity = self._entities.get(zid)
         plan = None
-        if off and (state != _NEW or (entity is not None and entity.is_on)):
+        if off and (doubt or state != _NEW or (entity is not None and entity.is_on)):
             plan = OnThenOff()
         if state == _NEW and zid in session.requested:
             # Its report is on the way and shows the hub before this command.
@@ -1048,17 +1073,33 @@ class Reconciler:
             or any(state in _PENDING for state in session.zones.values())
         ):
             return
+        # Shown on, judged "rebooted", never reported: the hub may believe
+        # them off since the boot, so an off for them stays on-then-off.
+        unreported: list[str] = []
+        for zid, state in session.zones.items():
+            judge = session.judges.get(zid)
+            verdict = session.verdict if judge is None else judge.verdict
+            entity = self._entities.get(zid)
+            if (
+                state == _NEW
+                and verdict == reboot.REBOOTED
+                and entity is not None
+                and entity.is_on
+            ):
+                self._in_doubt.add(zid)
+                unreported.append(entity.entity_id)
         if (report := self._report) is not None:
             # Once per restart, with the re-asserts of every session that
             # judged it.
             self._report = None
             _LOGGER.warning(
                 "%s: the hub restarted (tier %s) and forgot the zone states; "
-                "re-asserted: %s; failed: %s",
+                "re-asserted: %s; failed: %s%s",
                 self._hub.host(),
                 report.tier,
                 ", ".join(report.reasserted) or "none",
                 ", ".join(report.failed) or "none",
+                f"; not reported: {', '.join(unreported)}" if unreported else "",
             )
             self._set_restart(
                 reasserted_zones=list(report.reasserted),

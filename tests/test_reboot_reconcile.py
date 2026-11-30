@@ -1903,6 +1903,215 @@ async def test_drop_during_a_reassert_keeps_the_baseline(
     assert emulator.zones[DIMMER_ON].power
 
 
+# ---- a zone that never reports in a session that finds a restart ----
+
+
+def _drop_reports(emulated: EmulatedIntegration, zid: int) -> ReplyRule:
+    """Never answer zid's report requests on the next connection."""
+    emulator = emulated.emulator
+    number = len(emulator.connections) + 1
+    return emulator.drop_replies(
+        lambda conn, request: conn == number
+        and request.get("Service") == "ReportZoneProperties"
+        and request.get("ZID") == zid
+    )
+
+
+def _in_doubt(emulated: EmulatedIntegration) -> set[int]:
+    return set(_reconciler(emulated)._in_doubt)  # noqa: SLF001
+
+
+def _zone_writes(
+    emulated: EmulatedIntegration, connection: int, zid: int
+) -> list[dict[str, Any]]:
+    return [p for z, p in _set_zone_requests(emulated, connection) if z == zid]
+
+
+@pytest.mark.parametrize("internet", [False, True])
+async def test_off_for_a_zone_unreported_after_a_restart_is_on_then_off(
+    hass: HomeAssistant,
+    emulated_setup: EmulatedIntegration,
+    caplog: pytest.LogCaptureFixture,
+    internet: bool,
+) -> None:
+    """The hall never answers the refresh of the session that finds a restart.
+
+    Its report would be the boot default, so the hub may believe it off:
+    nothing is sent for it on its own, and an off after the session is
+    reconciled is still sent as on-then-off, so that it reaches the lamp.
+    Without internet the verdict (R2) comes before the refresh gives up;
+    with internet (R3) after.
+    """
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    hall = emulator.zones[SWITCH_ON]
+    await _first_session(emulated)
+    rule = _drop_reports(emulated, SWITCH_ON)
+    connection = await _reconnect_after(
+        emulated, lambda: emulator.reboot(internet=internet)
+    )
+    if internet:
+        await emulated.wait_until(
+            lambda: any(
+                "no report from the hub" in message
+                for message in _records(caplog, RECONCILE_LOGGER)
+            ),
+            what="the refresh gave up",
+        )
+        await emulator.minute()
+    await _wait_reconciled(emulated, 3)
+    rule.active = False
+    assert _set_zone_requests(emulated, connection) == [
+        (DIMMER_ON, {"Power": True, "PowerLevel": LEVEL})
+    ]
+    assert emulated.state(SWITCH_ON) == STATE_ON
+    assert hall.lamp_on and not hall.power
+    assert _in_doubt(emulated) == {SWITCH_ON}
+    hall_id = emulated.entity_id(SWITCH_ON)
+    assert _restart_warnings(caplog)[-1].endswith(
+        f"re-asserted: {emulated.entity_id(DIMMER_ON)}; failed: none; "
+        f"not reported: {hall_id}"
+    )
+
+    await _call_light(hass, SERVICE_TURN_OFF, hall_id)
+
+    assert _zone_writes(emulated, connection, SWITCH_ON) == [
+        {"Power": True},
+        {"Power": False},
+    ]
+    assert not hall.lamp_on
+    assert emulated.state(SWITCH_ON) == STATE_OFF
+    assert _in_doubt(emulated) == set()
+
+
+async def test_late_boot_default_report_keeps_the_doubt(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """The hall's report comes after the session was reconciled.
+
+    It is the boot default: it is shown (the session is trusted), but it
+    says nothing new, so an off from HA is still on-then-off and turns the
+    lamp off.
+    """
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    hall = emulator.zones[SWITCH_ON]
+    await _first_session(emulated)
+    held = _hold_switch_reports(emulated)
+    connection = await _reconnect_after(
+        emulated, lambda: emulator.reboot(internet=False)
+    )
+    await _wait_reconciled(emulated, 3)
+    assert _in_doubt(emulated) == {SWITCH_ON}
+    await emulator.release_replies(held)
+    await emulated.wait_states({SWITCH_ON: STATE_OFF})
+    assert hall.lamp_on
+    assert _in_doubt(emulated) == {SWITCH_ON}
+
+    await _call_light(hass, SERVICE_TURN_OFF, emulated.entity_id(SWITCH_ON))
+
+    assert _zone_writes(emulated, connection, SWITCH_ON) == [
+        {"Power": True},
+        {"Power": False},
+    ]
+    assert not hall.lamp_on
+
+
+async def test_a_hub_frame_ends_the_doubt(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """A wall switch shows the hall: a later off from HA goes alone."""
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    await _first_session(emulated)
+    rule = _drop_reports(emulated, SWITCH_ON)
+    connection = await _reconnect_after(
+        emulated, lambda: emulator.reboot(internet=False)
+    )
+    await _wait_reconciled(emulated, 3)
+    rule.active = False
+    assert _in_doubt(emulated) == {SWITCH_ON}
+    await emulator.wall_switch(SWITCH_ON, True)
+    await emulated.wait_until(lambda: not _in_doubt(emulated), what="doubt ended")
+
+    await _call_light(hass, SERVICE_TURN_OFF, emulated.entity_id(SWITCH_ON))
+
+    assert _zone_writes(emulated, connection, SWITCH_ON) == [{"Power": False}]
+    assert not emulator.zones[SWITCH_ON].lamp_on
+
+
+@pytest.mark.parametrize("case", ["shown-off", "no-restart"])
+async def test_no_doubt_for_an_unreported_zone_without_a_proved_restart(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration, case: str
+) -> None:
+    """No doubt for a zone HA shows off, or when the hub did not restart.
+
+    The porch never reports after a restart (HA shows it off), or the hall
+    never reports after a plain outage (not_rebooted): an off from HA goes
+    alone, as before.
+    """
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    zid = ZONE_OFF if case == "shown-off" else SWITCH_ON
+    await _first_session(emulated)
+    rule = _drop_reports(emulated, zid)
+    if case == "shown-off":
+        connection = await _reconnect_after(
+            emulated, lambda: emulator.reboot(internet=False)
+        )
+    else:
+        connection = await _outage(emulated)
+        await emulator.minute()
+    await _wait_reconciled(emulated, 3)
+    rule.active = False
+    assert _in_doubt(emulated) == set()
+
+    await _call_light(hass, SERVICE_TURN_OFF, emulated.entity_id(zid))
+
+    assert _zone_writes(emulated, connection, zid) == [{"Power": False}]
+    assert not emulator.zones[zid].lamp_on
+
+
+async def test_unreported_zone_judged_rebooted_is_in_doubt(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """The hall was settled in a session that dropped; its judge proves R2.
+
+    A plain outage: the hall reports on (settled), and the session drops
+    before its verdict. The hub then restarts without internet, and the
+    hall never answers: its judge (the dropped session's synced clock)
+    proves the restart, so the hall is in doubt.
+    """
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    hall = emulator.zones[SWITCH_ON]
+    await _first_session(emulated)
+    keep = _keep_open(emulated)
+    with patch.object(reconcile_module, "REFRESH_RETRY", LONG_RETRY):
+        await _outage(emulated)
+        await _wait_zones(emulated, {SWITCH_ON: DONE})
+    keep.active = False
+    rule = _drop_reports(emulated, SWITCH_ON)
+    connection = await _reconnect_after(
+        emulated, lambda: emulator.reboot(internet=False)
+    )
+    session = _reconciler(emulated)._session  # noqa: SLF001
+    assert session is not None
+    judge = session.judges[SWITCH_ON]
+    await _wait_reconciled(emulated, 3)
+    rule.active = False
+    assert judge.verdict == reboot.REBOOTED
+    assert _in_doubt(emulated) == {SWITCH_ON}
+
+    await _call_light(hass, SERVICE_TURN_OFF, emulated.entity_id(SWITCH_ON))
+
+    assert _zone_writes(emulated, connection, SWITCH_ON) == [
+        {"Power": True},
+        {"Power": False},
+    ]
+    assert not hall.lamp_on
+
+
 # ---- zones settled in a session that dropped ----
 #
 # A zone that an unreconciled session settled (report applied, Power
