@@ -241,7 +241,8 @@ class _Switch(LightEntity):
         """
         hub = self._hub
         if not hub.authenticated:
-            # Before the (re)authentication the hub would swallow it.
+            # Before the (re)authentication the zone states are not refreshed,
+            # and with a password the hub would swallow it.
             raise self._not_connected()
         result: asyncio.Future[None] = asyncio.get_running_loop().create_future()
 
