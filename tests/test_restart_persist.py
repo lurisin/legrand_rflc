@@ -34,6 +34,7 @@ from homeassistant.const import (
     STATE_UNAVAILABLE,
 )
 from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import storage
 from homeassistant.util import dt as dt_util
@@ -1368,7 +1369,7 @@ async def test_a_lost_setup_report_does_not_block_the_session(
     if lost == SWITCH_OFF:
         assert missing == [
             f"127.0.0.1: no report from the hub for zones [{lost}] within "
-            f"{SHORT_CAP} s; their lights are not created"
+            f"{SHORT_CAP} s; their lights are created only if it comes"
         ]
     else:
         assert missing == []
@@ -1407,8 +1408,8 @@ async def test_a_lost_zone_list_does_not_block_the_session(
     )
     assert _set_zone_requests(emulated) == []
     assert (
-        f"127.0.0.1: no zone list from the hub within {SHORT_CAP} s; no light is "
-        "created"
+        f"127.0.0.1: no zone list from the hub within {SHORT_CAP} s; the lights "
+        "are created only if it comes"
     ) in _records(caplog, RECONCILE_LOGGER)
     # What HA showed stays saved; the zones saved on are marked, to be
     # re-asserted at the next start.
@@ -2016,3 +2017,302 @@ async def test_a_saved_on_zone_without_light_after_unknown_is_not_marked(
     zones = _stored_zones(hass_storage, emulated)
     assert zones[str(SWITCH_ON)] == {"on": True, "level": None}
     assert _set_zone_requests(emulated) == []
+
+
+async def _marked_switch(
+    hass: HomeAssistant,
+    hass_storage: dict[str, Any],
+    emulated: EmulatedIntegration,
+    restarter: Restarter,
+) -> None:
+    """Zone 0 (saved on) left without a light by a restart: marked."""
+    await _restart_without_some_lights(
+        hass, hass_storage, emulated, restarter, "lost-report"
+    )
+    await _wait_saved(
+        hass_storage,
+        emulated,
+        lambda data: data["zones"][str(SWITCH_ON)].get("reassert"),
+        "the mark saved",
+    )
+
+
+async def test_news_before_the_verdict_keeps_a_zone_from_being_marked(
+    hass: HomeAssistant,
+    hass_storage: dict[str, Any],
+    emulated_setup: EmulatedIntegration,
+    restarter: Restarter,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A Power broadcast after the light platform gave up, before "rebooted".
+
+    The hub shows the zone: it is not forgotten, so it is not marked, and a
+    later off at the wall while HA is down is not reversed.
+    """
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    saved = await _saved_session(hass_storage, emulated)
+    await restarter.stop(power_cut={"storage": hass_storage, "stored": saved})
+    await emulator.reboot(internet=True)
+    rule = emulator.drop_replies(
+        lambda _c, request: request.get("Service") == "ReportZoneProperties"
+        and request.get("ZID") == SWITCH_ON
+    )
+    authenticated = emulated.event_count(Hub.EVENT_AUTHENTICATED)
+    assert await restarter.start(wait=False)
+    await emulated.wait_hub_event(Hub.EVENT_AUTHENTICATED, authenticated + 1)
+    await emulated.wait_until(
+        lambda: not _reconciler(emulated)._creating,  # noqa: SLF001
+        timeout=3.0,
+        what="the light platform done",
+    )
+    rule.active = False
+    await emulator.wall_switch(SWITCH_ON, True)
+    await emulator.minute()
+    await _wait_reconciled(emulated, timeout=5.0)
+    assert _reconciler(emulated)._reassert == set()  # noqa: SLF001
+    assert not any("not created" in message for message in _records(caplog, RECONCILE_LOGGER))
+    await _wait_saved(
+        hass_storage,
+        emulated,
+        lambda data: data["zones"][str(SWITCH_ON)] == {"on": True, "level": None}
+        and data["hub"]["first_system_time"] == emulator.first_system_time,
+        "saved without a mark",
+    )
+    await restarter.stop()
+    emulator.set_zone(SWITCH_ON, power=False)  # at the wall, HA down
+    connection = len(emulator.connections) + 2
+    assert await restarter.start()
+    await emulator.minute()
+    await _wait_reconciled(emulated, timeout=5.0)
+    assert _set_zone_requests(emulated, connection) == []
+    assert not emulator.zones[SWITCH_ON].lamp_on
+
+
+async def test_all_off_that_does_not_reach_the_hub_keeps_the_mark(
+    hass: HomeAssistant,
+    hass_storage: dict[str, Any],
+    emulated_setup: EmulatedIntegration,
+    restarter: Restarter,
+) -> None:
+    """All Off while this hub is unreachable sends it nothing: still marked."""
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    await _marked_switch(hass, hass_storage, emulated, restarter)
+    async with emulator.offline():
+        await emulated.wait_until(lambda: not emulated.hub.authenticated)
+        with pytest.raises(HomeAssistantError):
+            await hass.services.async_call(DOMAIN, "all_off", blocking=True)
+        assert _reconciler(emulated)._reassert == {SWITCH_ON}  # noqa: SLF001
+        await restarter.stop()
+    assert emulator.requests("TriggerRampAllCommand") == []
+    connection = len(emulator.connections) + 2
+    assert await restarter.start()
+    await emulator.minute()
+    await _wait_reconciled(emulated, timeout=5.0)
+    assert _set_zone_requests(emulated, connection) == [(SWITCH_ON, {"Power": True})]
+    assert emulated.state(SWITCH_ON) == STATE_ON
+    assert emulator.zones[SWITCH_ON].power and emulator.zones[SWITCH_ON].lamp_on
+
+
+async def test_another_hub_while_ha_is_up_drops_the_marks(
+    hass: HomeAssistant,
+    hass_storage: dict[str, Any],
+    emulated_setup: EmulatedIntegration,
+    restarter: Restarter,
+) -> None:
+    """A reconnection finds another MCUID (R0): its zone is not re-asserted."""
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    await _marked_switch(hass, hass_storage, emulated, restarter)
+    emulator.mcuid = OTHER_MCUID
+    authenticated = emulated.event_count(Hub.EVENT_AUTHENTICATED)
+    await emulator.drop()
+    await emulated.wait_hub_event(Hub.EVENT_AUTHENTICATED, authenticated + 1)
+    await emulator.minute()
+    await _wait_reconciled(emulated, timeout=5.0)
+    info = _reconciler(emulated).restart_info
+    assert (info.verdict, info.tier) == (reboot.UNKNOWN, reboot.TIER_MCUID)
+    assert _reconciler(emulated)._reassert == set()  # noqa: SLF001
+    await _wait_saved(
+        hass_storage,
+        emulated,
+        lambda data: "reassert" not in data["zones"][str(SWITCH_ON)],
+        "the mark dropped",
+    )
+    await restarter.stop()
+    connection = len(emulator.connections) + 2
+    assert await restarter.start()
+    await emulator.minute()
+    await _wait_reconciled(emulated, timeout=5.0)
+    assert _set_zone_requests(emulated, connection) == []
+
+
+async def test_another_hub_at_the_next_start_drops_the_marks(
+    hass: HomeAssistant,
+    hass_storage: dict[str, Any],
+    emulated_setup: EmulatedIntegration,
+    restarter: Restarter,
+) -> None:
+    """The restored session finds another MCUID while the zone is again
+    without a light: the mark is dropped, not carried to that hub."""
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    await _marked_switch(hass, hass_storage, emulated, restarter)
+    await restarter.stop()
+    emulator.mcuid = OTHER_MCUID
+    rule = emulator.drop_replies(
+        lambda _c, request: request.get("Service") == "ReportZoneProperties"
+        and request.get("ZID") == SWITCH_ON
+    )
+    assert await restarter.start(wait=False)
+    await emulated.wait_states({DIMMER_ON: STATE_ON})
+    await emulator.minute()
+    await _wait_reconciled(emulated, timeout=5.0)
+    rule.active = False
+    info = _reconciler(emulated).restart_info
+    assert (info.verdict, info.tier) == (reboot.UNKNOWN, reboot.TIER_MCUID)
+    await _wait_saved(
+        hass_storage,
+        emulated,
+        lambda data: "reassert" not in data["zones"][str(SWITCH_ON)],
+        "the mark dropped",
+    )
+    await restarter.stop()
+    connection = len(emulator.connections) + 2
+    assert await restarter.start()
+    await emulator.minute()
+    await _wait_reconciled(emulated, timeout=5.0)
+    assert _set_zone_requests(emulated, connection) == []
+
+
+async def test_a_marked_zone_not_reported_in_a_later_session_is_in_doubt(
+    hass: HomeAssistant,
+    hass_storage: dict[str, Any],
+    emulated_setup: EmulatedIntegration,
+    restarter: Restarter,
+) -> None:
+    """Next start: the marked zone is held, the connection drops; in the next
+    session it has not reported when "not_rebooted" comes. An off from HA is
+    sent as on, then off, so that the hub transmits it."""
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    await _marked_switch(hass, hass_storage, emulated, restarter)
+    await restarter.stop()
+    authenticated = emulated.event_count(Hub.EVENT_AUTHENTICATED)
+    assert await restarter.start()
+    reconciler = _reconciler(emulated)
+    assert emulated.state(SWITCH_ON) == STATE_ON
+    hub_connection = len(emulator.connections) + 1
+    rule = emulator.hold_replies(
+        lambda c, request: c == hub_connection
+        and request.get("Service") == "ReportZoneProperties"
+        and request.get("ZID") == SWITCH_ON
+    )
+    await emulator.drop()
+    await emulated.wait_hub_event(Hub.EVENT_AUTHENTICATED, authenticated + 2)
+    await emulator.wait_request("ReportZoneProperties", connection=hub_connection)
+    await emulator.minute()
+    await emulated.wait_until(
+        lambda: reconciler._session is not None  # noqa: SLF001
+        and reconciler._session.verdict == reboot.NOT_REBOOTED,  # noqa: SLF001
+        what="not_rebooted",
+    )
+    await _call_light(hass, SERVICE_TURN_OFF, emulated.entity_id(SWITCH_ON))
+    await emulator.release_replies(rule)
+    await _wait_reconciled(emulated, timeout=5.0)
+    await emulated.wait_states({SWITCH_ON: STATE_OFF})
+    assert _set_zone_requests(emulated, hub_connection) == [
+        (SWITCH_ON, {"Power": True}),
+        (SWITCH_ON, {"Power": False}),
+    ]
+    assert not emulator.zones[SWITCH_ON].lamp_on
+
+
+async def test_a_marked_reassert_joins_the_next_restart_report(
+    hass: HomeAssistant,
+    hass_storage: dict[str, Any],
+    emulated_setup: EmulatedIntegration,
+    restarter: Restarter,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A marked zone re-asserted in a session that dropped before it was
+    reconciled; the hub then restarts. One WARNING and one list for both."""
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    await _marked_switch(hass, hass_storage, emulated, restarter)
+    await restarter.stop()
+    caplog.clear()
+    rule = emulator.drop_replies(
+        lambda _c, request: request.get("Service") == "ReportZoneProperties"
+        and request.get("ZID") == SWITCH_OFF
+    )
+    authenticated = emulated.event_count(Hub.EVENT_AUTHENTICATED)
+    assert await restarter.start(wait=False)
+    await emulated.wait_hub_event(Hub.EVENT_AUTHENTICATED, authenticated + 1)
+    await emulated.wait_states({SWITCH_ON: STATE_ON, DIMMER_ON: STATE_ON})
+    await emulator.minute()
+    reconciler = _reconciler(emulated)
+    await emulated.wait_until(
+        lambda: reconciler._reasserted_marked[0],  # noqa: SLF001
+        what="the marked re-assert",
+    )
+    rule.active = False
+    await emulator.reboot(internet=True)
+    await emulated.wait_hub_event(Hub.EVENT_AUTHENTICATED, authenticated + 2)
+    await emulator.minute()
+    await _wait_reconciled(emulated, timeout=5.0)
+    names = [emulated.entity_id(zid) for zid in ON_ZONES]
+    assert reconciler.restart_info.reasserted_zones == names
+    warnings = [
+        message
+        for message in _records(caplog, RECONCILE_LOGGER)
+        if "re-asserted" in message
+    ]
+    assert warnings == [
+        "127.0.0.1: the hub restarted (tier R3) and forgot the zone states; "
+        "re-asserted from the state saved before the HA restart or entry "
+        f"reload: {', '.join(names)}; failed: none"
+    ]
+
+
+async def test_a_light_created_after_the_watchdog_is_not_marked(
+    hass: HomeAssistant,
+    hass_storage: dict[str, Any],
+    emulated_setup: EmulatedIntegration,
+    restarter: Restarter,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The replies come after the watchdog gave up: the lights exist, so
+    they are re-asserted as usual and not named or marked."""
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    saved = await _saved_session(hass_storage, emulated)
+    await restarter.stop(power_cut={"storage": hass_storage, "stored": saved})
+    await emulator.reboot(internet=True)
+    hub_connection = len(emulator.connections) + 2
+    rule = emulator.hold_replies(
+        lambda c, request: c == hub_connection
+        and request.get("Service") == "ReportZoneProperties"
+    )
+    authenticated = emulated.event_count(Hub.EVENT_AUTHENTICATED)
+    with patch.object(reconcile_module, "VERDICT_CAP", SHORT_CAP):
+        assert await restarter.start(wait=False)
+        await emulated.wait_hub_event(Hub.EVENT_AUTHENTICATED, authenticated + 1)
+        await emulated.wait_until(
+            lambda: not _reconciler(emulated)._creating,  # noqa: SLF001
+            timeout=3.0,
+            what="the watchdog",
+        )
+        await emulator.release_replies(rule)
+        await emulated.wait_states(SHOWN)
+        await emulator.minute()
+        await _wait_reconciled(emulated, timeout=5.0)
+    assert _reconciler(emulated)._reassert == set()  # noqa: SLF001
+    assert _set_zone_requests(emulated, hub_connection) == [
+        (SWITCH_ON, {"Power": True}),
+        (DIMMER_ON, {"Power": True, "PowerLevel": LEVEL}),
+    ]
+    assert not any(
+        "not created" in message for message in _records(caplog, RECONCILE_LOGGER)
+    )
