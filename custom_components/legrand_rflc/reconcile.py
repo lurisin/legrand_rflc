@@ -79,7 +79,9 @@ The refresh, the cap and the re-assert worker are background tasks of the
 config entry, created with eager_start=False. The hub event handlers run in
 the Hub's frame reader: they only update state and schedule tasks, never
 wait. EVENT_DISCONNECTED cancels every task and schedules nothing, so the
-disconnect that hub.cancel() causes at unload starts no work. Every wait
+disconnect that hub.cancel() causes at unload starts no work. HA's stop
+shuts the Reconciler down as an unload does, since the hub connection
+outlives the tasks HA cancels. Every wait
 goes through the module-level asyncio name, so the tests can scale it.
 
 Restart info (for a sensor and diagnostics): restart_info and
@@ -103,7 +105,12 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Final, Protocol
 
-from homeassistant.const import ATTR_DOMAIN, ATTR_SERVICE, EVENT_CALL_SERVICE
+from homeassistant.const import (
+    ATTR_DOMAIN,
+    ATTR_SERVICE,
+    EVENT_CALL_SERVICE,
+    EVENT_HOMEASSISTANT_STOP,
+)
 from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.util import dt as dt_util
 
@@ -381,6 +388,12 @@ class Reconciler:
         # TriggerRampAllCommand is written.
         entry.async_on_unload(
             hass.bus.async_listen(EVENT_CALL_SERVICE, self._on_ramp_all, _is_ramp_all)
+        )
+        # HA cancels the entry's background tasks just before it fires
+        # this, but the hub connection lives on: a later frame must not
+        # start a re-assert.
+        entry.async_on_unload(
+            hass.bus.async_listen(EVENT_HOMEASSISTANT_STOP, self._on_stop)
         )
 
     # ---- restart info ----
@@ -724,6 +737,11 @@ class Reconciler:
         ):
             with contextlib.suppress(ValueError):
                 hub.off(event, handler)
+
+    @callback
+    def _on_stop(self, _event: Event) -> None:
+        """HA is stopping: stop as at an unload, and schedule nothing more."""
+        self.async_shutdown()
 
     def _cancel(self) -> None:
         current = asyncio.current_task()

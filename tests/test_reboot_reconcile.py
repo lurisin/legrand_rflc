@@ -19,6 +19,7 @@ from unittest.mock import patch
 import pytest
 from homeassistant.const import (
     ATTR_ENTITY_ID,
+    EVENT_HOMEASSISTANT_STOP,
     EVENT_STATE_CHANGED,
     SERVICE_TURN_OFF,
     SERVICE_TURN_ON,
@@ -2929,3 +2930,38 @@ async def test_unload_during_a_hold_schedules_nothing(
     assert cap.cancelled()
     assert reconciler._session is None  # noqa: SLF001
     assert all(emulated.state(zid) == STATE_UNAVAILABLE for zid in SHOWN)
+
+
+async def test_ha_stop_during_a_hold_schedules_nothing(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """HA stops during a hold; the hub connection outlives the tasks.
+
+    HA cancels the entry's background tasks and then fires
+    EVENT_HOMEASSISTANT_STOP; the hub loop is a plain task and keeps
+    reading frames. A minute tick that proves the restart then re-asserts
+    nothing and starts no task.
+    """
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    reconciler = _reconciler(emulated)
+    await _first_session(emulated)
+    connection = await _reconnect_after(emulated, emulator.reboot)
+    await _wait_zones(emulated, {SWITCH_ON: HELD, DIMMER_ON: HELD})
+    tasks = [
+        task
+        for task in (reconciler._refresh_task, reconciler._cap_task)  # noqa: SLF001
+        if task is not None
+    ]
+    for task in tasks:
+        task.cancel("Home Assistant is stopping")
+    hass.bus.async_fire(EVENT_HOMEASSISTANT_STOP)
+    await asyncio.gather(*tasks, return_exceptions=True)
+    assert emulated.hub.connected
+
+    await emulator.minute()
+    await asyncio.sleep(0.1)
+
+    assert reconciler._session is None  # noqa: SLF001
+    assert reconciler._worker_task is None  # noqa: SLF001
+    assert _set_zone_requests(emulated, connection) == []
