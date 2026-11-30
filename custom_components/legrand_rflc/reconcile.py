@@ -24,12 +24,12 @@ read into a reboot.Marker.
   is unconditional). Once reconciled, the session is trusted and its frames
   update the baseline live (a sync within the boot is an update).
 * A zone that such a dropped session settled (a report applied, a
-  ZonePropertiesChanged with Power, an HA command that wrote a message, a
-  re-assert confirmed) is judged in the next session against that session
-  instead, with one
-  _Judge per such session: a restart before it says nothing about what the
-  hub knows of the zone since. "not_rebooted" (and R0) against the baseline
-  holds for these too; an undecided judge at the cap lets the report win.
+  ZonePropertiesChanged with Power, an HA command that wrote a message, an
+  all_on/all_off called, a re-assert confirmed) is judged in the next
+  session against that session instead, with one _Judge per such session:
+  a restart before it says nothing about what the hub knows of the zone
+  since. "not_rebooted" (and R0) against the baseline holds for these too;
+  an undecided judge at the cap lets the report win.
 * A restart is logged once, when a session is reconciled, with the
   re-asserts of every session that judged it (_Report): a session that
   finds it again against the same baseline after a drop adds to it.
@@ -60,11 +60,18 @@ for it on its own, but an off from HA stays on-then-off until a hub frame
 shows the zone (a ZonePropertiesChanged with Power, or a report other than
 the boot default).
 
+While a zone's hub state is in doubt, an on from HA waits until the hub
+shows the zone on, and an off meanwhile waits for the same Power true: an
+on and an off queued together in the hub's RF task transmit neither
+(Sources/RFM100_Tasks.c:2065-2089, 2712-2735). After a "not_rebooted"
+verdict a zone that has not reported yet is not in doubt.
+
 The hub answers in request order (Sources/Socket_Task.c:3258-3303), so a
 refresh report asked for before an HA command shows the hub before that
 command and arrives before its broadcast. If the command changes the
 Power the hub believes, or is an on-then-off, that broadcast follows: the
-report is kept back rather than shown for a moment, and applied only if
+report (every one asked for before the command, if the refresh asked
+again) is kept back rather than shown for a moment, and applied only if
 the command fails or if it shows the Power the command set.
 
 Re-asserts run one zone at a time in one worker: SetZoneProperties Power
@@ -81,8 +88,8 @@ the Hub's frame reader: they only update state and schedule tasks, never
 wait. EVENT_DISCONNECTED cancels every task and schedules nothing, so the
 disconnect that hub.cancel() causes at unload starts no work. HA's stop
 shuts the Reconciler down as an unload does, since the hub connection
-outlives the tasks HA cancels. Every wait
-goes through the module-level asyncio name, so the tests can scale it.
+outlives the tasks HA cancels. Every wait goes through the module-level
+asyncio name, so the tests can scale it.
 
 Restart info (for a sensor and diagnostics): restart_info and
 async_add_listener().
@@ -355,8 +362,8 @@ class Reconciler:
         self._session: _Session | None = None
         # Zone ID -> candidate of the last unreconciled session in which
         # HA settled the zone (a report applied, a Power broadcast, an HA
-        # command that wrote a message, a re-assert confirmed); cleared once
-        # a session is reconciled.
+        # command that wrote a message, an all_on/all_off called, a
+        # re-assert confirmed); cleared once a session is reconciled.
         self._settled: dict[int, tuple[reboot.Marker, int]] = {}
         self._report: _Report | None = None
         self._sessions = 0
