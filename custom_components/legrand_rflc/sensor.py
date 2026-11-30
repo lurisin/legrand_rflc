@@ -282,8 +282,9 @@ class _LastRestartSensor(_HubSensor):
     The value is the Reconciler's estimate of the boot (reboot.boot_estimate):
     from the seeded clock while the hub has not synced, else from
     firstSystemTime (the boot's first time sync). Unknown until one of them
-    has been seen, and after a restart until the new boot's first
-    BroadcastDiagnostics when the hub synced at once.
+    has been seen. After a restart it shows the previous boot until the
+    verdict proves the restart (unknown after an R1 verdict until the new
+    boot's first estimate).
     """
 
     _attr_device_class = SensorDeviceClass.TIMESTAMP

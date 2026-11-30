@@ -1015,6 +1015,50 @@ async def test_off_before_the_zones_report_for_a_zone_shown_off_is_plain(
     await emulated.wait_states({ZONE_OFF: STATE_OFF})
 
 
+@pytest.mark.parametrize("zid", [SWITCH_ON, DIMMER_ON], ids=["switch", "dimmer"])
+async def test_drop_between_the_steps_of_an_on_then_off_leaves_the_lamp_on(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration, zid: int
+) -> None:
+    """The connection drops after step 1 reached the hub, before step 2.
+
+    No restart: the lamp was switched off at the wall during the outage, so
+    HA still shows it on and holds it. Step 1 turns it on and the off
+    fails at once. Nothing is sent on its own afterwards: the hub reports
+    the zone on, HA shows it on, and a second off turns it off.
+    """
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    lamp = emulator.zones[zid]
+    await _first_session(emulated)
+    connection = await _outage(emulated, {zid: {"power": False, "power_level": 100}})
+    await _wait_zones(emulated, {zid: HELD})
+    assert not lamp.lamp_on and emulated.state(zid) == STATE_ON
+    emulator.rf_broadcast_delay = 0.1  # the RF task is busy: reply first
+    authentications = emulated.event_count("authenticated")
+    call = asyncio.create_task(
+        _call_light(hass, SERVICE_TURN_OFF, emulated.entity_id(zid))
+    )
+    await emulator.wait_request("SetZoneProperties", connection=connection, zid=zid)
+    await emulator.drop()
+    with pytest.raises(HomeAssistantError) as error:
+        await call
+    assert error.value.translation_key == "not_connected"
+    await emulator.wait_for(lambda: lamp.lamp_on, what="lamp on")
+    await emulated.wait_hub_event("authenticated", authentications + 1)
+    emulator.rf_broadcast_delay = 0
+    # The new connection's report shows the zone on: applied at once.
+    await _wait_zones(emulated, {zid: DONE})
+    assert emulated.state(zid) == STATE_ON
+    assert lamp.power
+    assert _set_zone_requests(emulated, connection + 1) == []
+
+    await _call_light(hass, SERVICE_TURN_OFF, emulated.entity_id(zid))
+
+    assert _set_zone_requests(emulated, connection + 1) == [(zid, {"Power": False})]
+    await emulator.wait_for(lambda: not lamp.lamp_on, what="lamp off")
+    await emulated.wait_states({zid: STATE_OFF})
+
+
 async def test_off_before_the_zones_report_after_not_rebooted_is_plain(
     hass: HomeAssistant, emulated_setup: EmulatedIntegration
 ) -> None:
