@@ -26,7 +26,10 @@ that into "unknown".
 "rebooted" is the only verdict that makes the integration transmit (it
 re-asserts the zones the hub forgot), so every tier that yields it is
 limited to what the firmware cannot produce without a reset. When in doubt
-a tier does not decide, and the hub's report wins.
+a tier does not decide, and the hub's report wins. (A zone saved as
+forgotten at a restart before an HA restart, and never re-asserted, is
+re-asserted on "not_rebooted" too: either verdict means the same hub,
+which still believes it off. See reconcile.py.)
 
 Firmware citations are relative to "sept 2026 - 4.7.x/Embedded/" of the
 LC7001 4.7.x source; "MQX/..." is relative to "sept 2026 - 4.7.x/".
@@ -410,7 +413,8 @@ def decide(baseline: Marker, candidate: Marker) -> tuple[str | None, str | None]
     # boot, anything else (0 included) a new one. Two boots that both synced
     # through the minute-resolution NIST fallback within the same minute
     # would compare equal: that yields "not_rebooted", which transmits
-    # nothing.
+    # nothing (only the re-assert a zone saved as forgotten gets on either
+    # verdict).
     base_first = baseline.first_system_time
     if base_first is not None and base_first != 0:
         if candidate.first_system_time is None:

@@ -178,14 +178,74 @@ def test_parse_without_hub() -> None:
         {"zones": {}, "saved_at": "2026-11-30T15:00:00"},
         # Values the hub cannot send.
         {"zones": {}, "hub": {"effective_tz": 10**14}},
-        {"zones": {}, "hub": {"effective_tz": -86401}},
+        {"zones": {}, "hub": {"effective_tz": 2**31}},
+        {"zones": {}, "hub": {"effective_tz": -(2**31) - 1}},
         {"zones": {}, "hub": {"current_time": -(10**12)}},
         {"zones": {}, "hub": {"current_time": 2**40}},
+        {"zones": {}, "hub": {"current_time": -1}},
+        {"zones": {"0": {"on": True, "reassert": 1}}},
     ],
 )
 def test_parse_rejects_the_wrong_shape(data: Any) -> None:
     with pytest.raises(InvalidSavedState):
         parse(data, NOW, MONOTONIC)
+
+
+def test_reassert_round_trip() -> None:
+    """Only zones saved on carry the mark; it is read back."""
+    zones = {0: SavedZone(on=True), 1: SavedZone(on=True, level=40), 2: SavedZone(on=False)}
+    data = snapshot(_marker(), zones, NOW, MONOTONIC, reassert={1, 2})
+    assert data["zones"] == {
+        "0": {"on": True, "level": None},
+        "1": {"on": True, "level": 40, "reassert": True},
+        "2": {"on": False, "level": None},
+    }
+    state = parse(json.loads(json.dumps(data)), NOW, MONOTONIC)
+    assert state.reassert == {1}
+    assert state.zones == zones
+    # A mark on a zone saved off is ignored.
+    state = parse({"zones": {"2": {"on": False, "reassert": True}}}, NOW, MONOTONIC)
+    assert state.reassert == set()
+
+
+@pytest.mark.parametrize(
+    ("message", "ha_now"),
+    [
+        (
+            {
+                "Service": "ReportSystemProperties",
+                "PropertyList": {
+                    "CurrentTime": reboot.SEEDED_TIME + 60,
+                    "EffectiveTimeZone": 90000,
+                },
+            },
+            NOW,
+        ),
+        (
+            {
+                "Service": "ReportSystemProperties",
+                "PropertyList": {
+                    "CurrentTime": reboot.SEEDED_TIME + 60 + 18000,
+                    "EffectiveTimeZone": -18000,
+                },
+            },
+            datetime(1975, 1, 1, tzinfo=UTC),
+        ),
+    ],
+    ids=["offset-beyond-a-day", "ha-clock-in-1975"],
+)
+def test_what_this_module_writes_is_read_back(
+    message: dict[str, Any], ha_now: datetime
+) -> None:
+    """A hub offset set by a client, or HA's clock before 2000 at the save."""
+    marker = reboot.Marker()
+    assert reboot.update(marker, message, MONOTONIC)
+    data = json.loads(json.dumps(snapshot(marker, {}, ha_now, MONOTONIC)))
+    state = parse(data, NOW, MONOTONIC + 60)
+    assert state.marker is not None
+    assert state.marker.effective_tz == marker.effective_tz
+    # Seeded clock: an estimate, without overflow.
+    assert reboot.boot_estimate(state.marker, NOW, MONOTONIC + 60) is not None
 
 
 def test_a_parsed_marker_gives_a_boot_estimate() -> None:

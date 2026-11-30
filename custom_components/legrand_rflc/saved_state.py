@@ -6,6 +6,9 @@ One Home Assistant Store per config entry, key ``legrand_rflc.<entry_id>``:
   and, for a dimmer, ``level``, the hub's own PowerLevel (1-100) that a
   re-assert sends. Held zones are saved as HA shows them, on. A zone
   whose light is unavailable keeps the state HA showed before.
+  ``reassert``: true for a zone saved on that the hub forgot at a restart
+  found against the saved state, and that was never re-asserted because
+  its light was not created then (see reconcile.py). Absent otherwise.
 * ``hub``: the reboot.Marker of the last trusted session (the baseline),
   never that of a session still being reconciled. Its monotonic reception
   time is saved as a UTC time (``current_time_received``) and turned back
@@ -20,7 +23,7 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Final
@@ -40,11 +43,13 @@ STORAGE_MINOR_VERSION: Final = 1
 _MIN_LEVEL: Final = 1
 _MAX_LEVEL: Final = 100
 
-# The span of a plausible effective GMT offset (Sources/Event_Task.c:
-# 2440-2499 keeps it within a day), and of a saved time: any value outside
-# them is not what this module wrote.
-_MAX_TZ: Final = 86400
-_MIN_YEAR: Final = 2000
+# What this module can have written: EffectiveTimeZone is any int32 a
+# client set (Sources/Socket_Task.c:9812-9830, Includes/typedefs.h:217,
+# 220), CurrentTime is unsigned 32-bit arithmetic, and a time HA's clock
+# gave (one without an RTC can start in 1970). Within these bounds every
+# later computation (reboot.boot_estimate) stays in range.
+_INT32: Final = 2**31
+_MIN_YEAR: Final = 1970
 _MAX_YEAR: Final = 2200
 
 _INT_FIELDS: Final = (
@@ -84,6 +89,8 @@ class SavedState:
     marker: reboot.Marker | None
     zones: dict[int, SavedZone]
     saved_at: datetime | None
+    # Zones saved on with "reassert" (see the module docstring).
+    reassert: set[int]
     # The data as it was read, for the diagnostics.
     raw: dict[str, Any]
 
@@ -177,12 +184,11 @@ def marker_from_dict(
         value = values[key]
         if value is not None and not 0 <= value < reboot.COUNTER_LIMIT:
             raise InvalidSavedState(f"hub.{key} is out of range")
-    # CurrentTime is the MQX clock (32 bits) less the offset.
     if (ct := values["current_time"]) is not None and not (
-        -_MAX_TZ <= ct < reboot.COUNTER_LIMIT + _MAX_TZ
+        0 <= ct < reboot.COUNTER_LIMIT
     ):
         raise InvalidSavedState("hub.current_time is out of range")
-    if (tz := values["effective_tz"]) is not None and not -_MAX_TZ <= tz <= _MAX_TZ:
+    if (tz := values["effective_tz"]) is not None and not -_INT32 <= tz < _INT32:
         raise InvalidSavedState("hub.effective_tz is out of range")
     monotonic: float | None = None
     if (received := data.get("current_time_received")) is not None:
@@ -207,19 +213,27 @@ def marker_from_dict(
 # ---- zones ----
 
 
-def zones_to_dict(zones: Mapping[int, SavedZone]) -> dict[str, Any]:
-    """JSON-serializable zones, keyed by zone ID as a string."""
-    return {
-        str(zid): {"on": zone.on, "level": zone.level}
-        for zid, zone in sorted(zones.items())
-    }
+def zones_to_dict(
+    zones: Mapping[int, SavedZone], reassert: Collection[int] = ()
+) -> dict[str, Any]:
+    """JSON-serializable zones, keyed by zone ID as a string.
+
+    reassert: the zones to save with "reassert" (only those saved on).
+    """
+    data: dict[str, Any] = {}
+    for zid, zone in sorted(zones.items()):
+        data[str(zid)] = {"on": zone.on, "level": zone.level}
+        if zone.on and zid in reassert:
+            data[str(zid)]["reassert"] = True
+    return data
 
 
-def zones_from_dict(data: Any) -> dict[int, SavedZone]:
-    """The zones saved by zones_to_dict."""
+def zones_from_dict(data: Any) -> tuple[dict[int, SavedZone], set[int]]:
+    """The zones saved by zones_to_dict, and those to re-assert."""
     if not isinstance(data, Mapping):
         raise InvalidSavedState("zones is not an object")
     zones: dict[int, SavedZone] = {}
+    reassert: set[int] = set()
     for key, value in data.items():
         try:
             zid = int(key)
@@ -234,8 +248,13 @@ def zones_from_dict(data: Any) -> dict[int, SavedZone]:
             type(level) is not int or not _MIN_LEVEL <= level <= _MAX_LEVEL
         ):
             raise InvalidSavedState(f"zone {key} has an invalid level")
+        flag = value.get("reassert", False)
+        if not isinstance(flag, bool):
+            raise InvalidSavedState(f"zone {key} has an invalid reassert")
         zones[zid] = SavedZone(on=value["on"], level=level)
-    return zones
+        if flag and value["on"]:
+            reassert.add(zid)
+    return zones, reassert
 
 
 # ---- the whole store ----
@@ -246,6 +265,8 @@ def snapshot(
     zones: Mapping[int, SavedZone],
     now_utc: datetime | None = None,
     now_monotonic: float | None = None,
+    *,
+    reassert: Collection[int] = (),
 ) -> dict[str, Any]:
     """The data written to the Store."""
     now_utc = _utcnow() if now_utc is None else now_utc
@@ -257,7 +278,7 @@ def snapshot(
             if marker is None
             else marker_to_dict(marker, now_utc, now_monotonic)
         ),
-        "zones": zones_to_dict(zones),
+        "zones": zones_to_dict(zones, reassert),
     }
 
 
@@ -274,10 +295,12 @@ def parse(
     saved_at: datetime | None = None
     if (raw_saved_at := data.get("saved_at")) is not None:
         saved_at = _time(raw_saved_at, "saved_at")
+    zones, reassert = zones_from_dict(data.get("zones", {}))
     return SavedState(
         marker=marker_from_dict(data.get("hub"), now_utc, now_monotonic),
-        zones=zones_from_dict(data.get("zones", {})),
+        zones=zones,
         saved_at=saved_at,
+        reassert=reassert,
         raw=dict(data),
     )
 

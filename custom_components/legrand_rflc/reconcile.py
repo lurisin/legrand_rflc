@@ -38,7 +38,8 @@ read into a reboot.Marker.
 
 Holds
 -----
-"rebooted" is the only verdict that transmits. In an unreconciled session,
+"rebooted" is the only verdict that transmits (but see "Zones the hub
+forgot before an HA restart" below). In an unreconciled session,
 a zone HA shows on whose report is the boot default (Power false, and
 PowerLevel 100 for a dimmer, Sources/Zones.c:31-35) is held: the report is
 not written and HA keeps showing it on. Every other report is applied at
@@ -125,6 +126,19 @@ platforms are set up). A disconnect after an authentication ends it too
 (the platform's missing replies will not come); one before the first
 authentication does not (the platform has not asked yet).
 
+Zones the hub forgot before an HA restart: a zone saved on that the
+restored session found "rebooted" but never created (its report or the
+zone list lost, or the connection dropped first) was never re-asserted,
+and the new baseline is the boot that forgot it. It is saved with
+"reassert" (self._reassert). At the next setup it is created as saved and
+held; "rebooted" or "not_rebooted" re-asserts it (the hub still believes
+it off since that restart), "unknown" (another hub, or no proof) lets the
+report win. Anything newer about the zone drops the mark: a report other
+than the boot default, a ZonePropertiesChanged with Power (also without a
+light: what HA would show is saved), an HA command, all_on/all_off, the
+re-assert attempt itself. A disabled light or a zone the hub no longer
+lists is not marked.
+
 R0, R3 and R4 compare per-boot values of the hub and hold across an HA
 restart. R1 holds as a saved flag (the reset after an announcement is
 unconditional). R2 compares the hub's seeded uptime with the time since
@@ -163,6 +177,7 @@ from homeassistant.const import (
     EVENT_HOMEASSISTANT_STOP,
 )
 from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
 
 from . import reboot
@@ -470,6 +485,15 @@ class Reconciler:
         # The zones the hub listed, and those whose reply the platform got.
         self._listed: list[int] | None = None
         self._handled: set[int] = set()
+        # Zones saved on that the hub forgot at a restart and that were
+        # never re-asserted (see the module docstring); saved.
+        self._reassert: set[int] = set()
+        # Saved-on zones the light platform did not create in the restored
+        # session (set when the creation ends).
+        self._unadopted: set[int] = set()
+        # Marked zones re-asserted when no restart is being reported: their
+        # entity ids, re-asserted and failed, for one WARNING.
+        self._reasserted_marked: tuple[list[str], list[str]] = ([], [])
         # True from the first authentication on: the platforms are set up
         # then, so a disconnect before it ends no creation.
         self._authenticated_once = False
@@ -524,6 +548,7 @@ class Reconciler:
             self._baseline_saved = True
             self._saved_identity = _identity(saved.marker)
             self._restored_zones = dict(saved.zones)
+            self._reassert = set(saved.reassert)
             self._refine_boot_estimate(saved.marker)
         hub.on(hub.EVENT_AUTHENTICATED, self._on_authenticated)
         hub.on(hub.EVENT_DISCONNECTED, self._on_disconnected)
@@ -613,6 +638,27 @@ class Reconciler:
         entity = self._entities.get(zid)
         return entity if entity is not None else self._adopting.get(zid)
 
+    def _registry_entry(self, zid: int) -> er.RegistryEntry | None:
+        registry = er.async_get(self._hass)
+        entity_id = registry.async_get_entity_id(
+            "light", DOMAIN, f"{self._hub.host()}:{zid}"
+        )
+        return None if entity_id is None else registry.async_get(entity_id)
+
+    def _name(self, zid: int) -> str:
+        """The entity id of zone zid's light, also when it is not created."""
+        entity = self._entity(zid)
+        if entity is not None and entity.entity_id:
+            return entity.entity_id
+        entry = self._registry_entry(zid)
+        return entry.entity_id if entry is not None else f"zone {zid}"
+
+    def _unmark(self, zid: int) -> None:
+        """Newer information about zone zid: no re-assert for an old restart."""
+        if zid in self._reassert:
+            self._reassert.discard(zid)
+            self._schedule_save()
+
     @callback
     def adopt(self, entity: ZoneEntity, zid: int, message: Mapping) -> None:
         """The light platform creates entity for zone zid from its report.
@@ -622,7 +668,9 @@ class Reconciler:
         entry reload, a zone saved on whose report is the boot default is
         created as saved and held, unless the verdict already lets the
         report win (not_rebooted, unknown); the verdict then decides it as
-        any held zone. Every other zone is created as reported.
+        any held zone. A zone marked "reassert" is held the same way, and
+        "not_rebooted" re-asserts it too. Every other zone is created as
+        reported.
 
         Until it registers, the entity is reached through _entity(), and the
         Reconciler passes it what the hub broadcasts for its zone (it does
@@ -632,25 +680,53 @@ class Reconciler:
         saved = self._restored_zones.pop(zid, None)
         # Until it listens itself, the Reconciler passes it its broadcasts.
         self._adopting[zid] = entity
-        if (session := self._session) is None:
-            return
         properties = message.get(self._hub.PROPERTY_LIST)
-        verdict = _verdict(session, zid)
+        boot_default = isinstance(properties, Mapping) and entity.is_boot_default(
+            properties
+        )
+        session = self._session
         if (
-            not session.restored
+            session is None
+            or not session.restored
             or session.ramp_all is not None
             or saved is None
             or not saved.on
-            or not isinstance(properties, Mapping)
-            or not entity.is_boot_default(properties)
-            or (verdict is not None and verdict != reboot.REBOOTED)
+            or not boot_default
         ):
-            # As the hub reports it: settled in this session.
+            # Newer than the mark, if any.
+            self._unmark(zid)
+            if session is not None:
+                # As the hub reports it: settled in this session.
+                session.zones[zid] = _DONE
+                self._settle(zid)
+            return
+        verdict = _verdict(session, zid)
+        marked = zid in self._reassert
+        if verdict == reboot.UNKNOWN or (
+            verdict == reboot.NOT_REBOOTED and not marked
+        ):
+            # The report wins.
+            self._unmark(zid)
             session.zones[zid] = _DONE
             self._settle(zid)
+            if verdict == reboot.UNKNOWN and (late := self._late) is not None:
+                # Created after "unknown" at the cap: named as the zones
+                # shown as reported then.
+                name = self._name(zid)
+                late[1].append(name)
+                _LOGGER.warning(
+                    "%s: cannot tell whether the hub restarted%s (no proof "
+                    "within %s s); its report wins, nothing is re-asserted; "
+                    "shown as reported: %s",
+                    self._hub.host(),
+                    _SINCE_SAVED if late[3] else "",
+                    late[2],
+                    name,
+                )
             return
         entity.restore(saved)
-        if verdict == reboot.REBOOTED:
+        if verdict is not None:
+            # rebooted, or not_rebooted for a marked zone.
             session.zones[zid] = _QUEUED
             session.queue.append(zid)
             self._start_worker()
@@ -667,6 +743,7 @@ class Reconciler:
         for zid in list(self._restored_zones):
             if zid not in listed:
                 del self._restored_zones[zid]
+        self._reassert &= listed
         gone = [zid for zid in self._shown if zid not in listed]
         for zid in gone:
             del self._shown[zid]
@@ -695,11 +772,23 @@ class Reconciler:
 
     def _end_creation(self) -> None:
         self._creating = False
+        # The saved-on zones without a light: a disabled light is not one.
+        self._unadopted = {
+            zid
+            for zid, zone in self._restored_zones.items()
+            if zone.on and not self._disabled(zid)
+        }
+        for zid in [zid for zid in self._reassert if self._disabled(zid)]:
+            self._unmark(zid)
         self._restored_zones.clear()
         if self._creation_task is not None:
             if self._creation_task is not asyncio.current_task():
                 self._creation_task.cancel()
             self._creation_task = None
+
+    def _disabled(self, zid: int) -> bool:
+        entry = self._registry_entry(zid)
+        return entry is not None and entry.disabled
 
     @callback
     def platforms_forwarded(self) -> None:
@@ -797,12 +886,13 @@ class Reconciler:
             session.outstanding[zid] -= 1
         if self._kept_back(zid, message):
             return False
-        if zid in self._in_doubt and not (
+        if not (
             isinstance(properties, Mapping) and entity.is_boot_default(properties)
         ):
             # The hub has learned the zone since the restart. A late boot
             # default report says nothing new.
             self._in_doubt.discard(zid)
+            self._unmark(zid)
         session = self._session
         if session is None:
             return True
@@ -831,17 +921,28 @@ class Reconciler:
             session.held[zid] = message
             session.zones[zid] = _HELD
             return False
-        if verdict == reboot.REBOOTED:
+        if self._reasserts(zid, verdict):
             if state != _QUEUED:
                 session.zones[zid] = _QUEUED
                 session.queue.append(zid)
                 self._start_worker()
             return False
         # not_rebooted, or unknown: the hub's report wins.
+        self._unmark(zid)
         session.zones[zid] = _DONE
         self._settle(zid)
         self._maybe_reconciled()
         return True
+
+    def _reasserts(self, zid: int, verdict: str) -> bool:
+        """True if verdict re-asserts zone zid (held or with a boot default).
+
+        "rebooted"; and "not_rebooted" for a zone marked "reassert": the hub
+        still believes it off since the restart that forgot it.
+        """
+        return verdict == reboot.REBOOTED or (
+            verdict == reboot.NOT_REBOOTED and zid in self._reassert
+        )
 
     def _kept_back(self, zid: int, message: Mapping) -> bool:
         """True if zid's report is older than an HA command and kept back."""
@@ -884,6 +985,7 @@ class Reconciler:
         # Newer than a report kept back by zone_report().
         self._superseded.pop(zid, None)
         self._in_doubt.discard(zid)
+        self._unmark(zid)
         if session is None:
             return
         self._settle(zid)
@@ -905,9 +1007,12 @@ class Reconciler:
         and a re-assert after an All Off it did handle would turn a lamp
         back on.
         """
+        power = event.data.get(ATTR_SERVICE) == SERVICE_ALL_ON
+        # Every lamp follows it: no re-assert for an old restart.
+        for zid in list(self._reassert):
+            self._unmark(zid)
         if (session := self._session) is None:
             return
-        power = event.data.get(ATTR_SERVICE) == SERVICE_ALL_ON
         # Zones whose entity is created after it are created as reported.
         session.ramp_all = power
         for zid, state in list(session.zones.items()):
@@ -952,6 +1057,8 @@ class Reconciler:
         if superseded is not None and superseded.kept is not None:
             # Kept back for an earlier command: older than this one.
             del self._superseded[zid]
+        # Newer than a mark: what HA asks for now wins.
+        self._unmark(zid)
         pending = self._pending_on.get(zid)
         if pending is not None and not pending.done():
             # An HA command waits for the hub to show the zone on: an off
@@ -1041,7 +1148,7 @@ class Reconciler:
 
     def _snapshot(self) -> dict[str, Any]:
         """What the store holds: the baseline and what HA shows."""
-        data = snapshot(self._baseline, self._shown)
+        data = snapshot(self._baseline, self._shown, reassert=self._reassert)
         loaded = self._loaded
         if (
             self._baseline_saved
@@ -1235,10 +1342,37 @@ class Reconciler:
         """
         zid = message.get(self._hub.ZID)
         if (entity := self._adopting.get(zid)) is None:
+            if zid not in self._entities:
+                self._zone_changed_without_light(zid, message)
             return
         self.zone_changed(zid, message)
         entity.resolve_power_on(message)
         entity.set_properties(message)
+
+    def _zone_changed_without_light(self, zid: Any, message: Mapping) -> None:
+        """A wall switch or another client changed a zone that has no light.
+
+        Its light was not created (yet): what it would show is saved, and
+        a mark is dropped (newer than the restart that forgot the zone).
+        """
+        properties = message.get(self._hub.PROPERTY_LIST)
+        if (
+            self._shut_down
+            or (shown := self._shown.get(zid)) is None
+            or not isinstance(properties, Mapping)
+            or not isinstance(power := properties.get(self._hub.POWER), bool)
+        ):
+            return
+        self._unmark(zid)
+        # Newer than what was saved: a light created after it is created
+        # as the hub reports it.
+        self._restored_zones.pop(zid, None)
+        level = shown.level
+        if level is not None and type(
+            new_level := properties.get(self._hub.POWER_LEVEL)
+        ) is int and 1 <= new_level <= 100:
+            level = new_level
+        self.zone_shown(zid, SavedZone(on=power, level=level))
 
     async def _on_marker_frame(self, message: Mapping) -> None:
         marker = self._baseline if self._trusted else self._candidate
@@ -1434,17 +1568,17 @@ class Reconciler:
         applied: list[str] = []
         for zid in zids:
             message = session.held.pop(zid)
-            if verdict == reboot.REBOOTED:
+            if self._reasserts(zid, verdict):
                 session.zones[zid] = _QUEUED
                 session.queue.append(zid)
                 continue
+            self._unmark(zid)
             session.zones[zid] = _DONE
             self._settle(zid)
             if (entity := self._entity(zid)) is not None:
                 entity.apply_report(message)
                 applied.append(entity.entity_id or f"zone {zid}")
-        if verdict == reboot.REBOOTED:
-            self._start_worker()
+        self._start_worker()
         return applied
 
     def _maybe_cancel_cap(self, session: _Session) -> None:
@@ -1648,6 +1782,16 @@ class Reconciler:
             ):
                 self._in_doubt.add(zid)
                 unreported.append(entity.entity_id)
+        # Saved on, never created in the restored session: the hub forgot
+        # them at the restart it found; re-asserted at the next setup.
+        not_created: list[str] = []
+        if session.restored and session.verdict == reboot.REBOOTED:
+            for zid in sorted(self._unadopted):
+                if zid not in self._reassert:
+                    self._reassert.add(zid)
+                    self._schedule_save()
+                not_created.append(self._name(zid))
+        self._unadopted = set()
         if (report := self._report) is not None:
             # Once per restart, with the re-asserts of every session that
             # judged it.
@@ -1662,11 +1806,34 @@ class Reconciler:
                 else "",
                 ", ".join(report.reasserted) or "none",
                 ", ".join(report.failed) or "none",
-                f"; not reported: {', '.join(unreported)}" if unreported else "",
+                (f"; not reported: {', '.join(unreported)}" if unreported else "")
+                + (
+                    f"; not created, re-asserted at the next start: "
+                    f"{', '.join(not_created)}"
+                    if not_created
+                    else ""
+                ),
             )
             self._set_restart(
                 reasserted_zones=list(report.reasserted),
                 failed_reasserts=list(report.failed),
+            )
+        reasserted, failed = self._reasserted_marked
+        if reasserted or failed:
+            # Marked zones re-asserted while no restart was being reported.
+            self._reasserted_marked = ([], [])
+            _LOGGER.warning(
+                "%s: re-asserted from the state saved before the HA restart or "
+                "entry reload, for lights the hub forgot at an earlier restart: "
+                "%s; failed: %s",
+                self._hub.host(),
+                ", ".join(reasserted) or "none",
+                ", ".join(failed) or "none",
+            )
+            self._set_restart(
+                reasserted_zones=list(reasserted),
+                failed_reasserts=list(failed),
+                from_saved_state=True,
             )
         self._session = None
         self._settled.clear()
@@ -1745,6 +1912,8 @@ class Reconciler:
                 continue
             session.zones[zid] = _REASSERTING
             session.in_flight = zid
+            # Before the send: its confirmation (a Power broadcast) unmarks.
+            marked = zid in self._reassert
             try:
                 failure = await self._async_reassert_zone(session, entity)
             except OSError as err:  # NotConnectedError, or what the socket stored
@@ -1759,10 +1928,15 @@ class Reconciler:
                 continue
             # An adopted entity has its entity id once HA has added it.
             name = entity.entity_id or f"zone {zid}"
+            # One attempt for an old restart, whatever its outcome.
+            self._unmark(zid)
             if failure is None:
                 self._settle(zid)
             else:
                 _LOGGER.warning("%s: re-assert failed: %s", name, failure)
+            if self._report is None and marked:
+                reasserted, failed = self._reasserted_marked
+                (reasserted if failure is None else failed).append(name)
             if (report := self._report) is not None:
                 # A zone re-asserted again for the same restart: its last
                 # outcome counts.
