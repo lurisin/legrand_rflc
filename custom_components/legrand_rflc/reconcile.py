@@ -507,28 +507,8 @@ class Reconciler:
         properties = message.get(self._hub.PROPERTY_LIST)
         if (session := self._session) is not None and session.outstanding.get(zid):
             session.outstanding[zid] -= 1
-        superseded = self._superseded.get(zid)
-        if superseded is not None:
-            if superseded.older <= 0:
-                # Asked for after the command: newer than it.
-                del self._superseded[zid]
-            else:
-                superseded.older -= 1
-                if superseded.on_then_off or (
-                    not isinstance(properties, Mapping)
-                    or properties.get(self._hub.POWER) is not superseded.power
-                ):
-                    # Older than the command, which changes the Power the
-                    # hub believes, so its broadcast follows: writing this
-                    # report would flap the state. Kept in case the
-                    # command fails.
-                    superseded.kept = message
-                    return False
-                # The command may change nothing the hub believes (no
-                # broadcast then): this report is the hub's word.
-                superseded.kept = None
-                if superseded.older <= 0:
-                    del self._superseded[zid]
+        if self._kept_back(zid, message):
+            return False
         if zid in self._in_doubt and not (
             isinstance(properties, Mapping) and entity.is_boot_default(properties)
         ):
@@ -574,6 +554,33 @@ class Reconciler:
         self._settle(zid)
         self._maybe_reconciled()
         return True
+
+    def _kept_back(self, zid: int, message: Mapping) -> bool:
+        """True if zid's report is older than an HA command and kept back."""
+        superseded = self._superseded.get(zid)
+        if superseded is None:
+            return False
+        if superseded.older <= 0:
+            # Asked for after the command: newer than it.
+            del self._superseded[zid]
+            return False
+        superseded.older -= 1
+        properties = message.get(self._hub.PROPERTY_LIST)
+        if superseded.on_then_off or (
+            not isinstance(properties, Mapping)
+            or properties.get(self._hub.POWER) is not superseded.power
+        ):
+            # Older than the command, which changes the Power the hub
+            # believes, so its broadcast follows: writing this report would
+            # flap the state. Kept in case the command fails.
+            superseded.kept = message
+            return True
+        # The command may change nothing the hub believes (no broadcast
+        # then): this report is the hub's word.
+        superseded.kept = None
+        if superseded.older <= 0:
+            del self._superseded[zid]
+        return False
 
     @callback
     def zone_changed(self, zid: int, message: Mapping) -> None:
