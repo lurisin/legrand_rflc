@@ -1768,6 +1768,34 @@ def _report_before_command(emulated: EmulatedIntegration, zid: int) -> Any:
     return patch.object(hub, "send", send_releasing)
 
 
+@pytest.mark.parametrize("service", [SERVICE_TURN_ON, SERVICE_TURN_OFF])
+async def test_two_reports_before_a_command_after_a_retry(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration, service: str
+) -> None:
+    """The hall's first report is late and the refresh asks again.
+
+    Both replies come just before the command's SetZoneProperties is
+    written: both show the hub before the command, so neither is shown
+    for a moment.
+    """
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    await _first_session(emulated)
+    log = StateLog(hass, emulated)
+    number = len(emulator.connections) + 1
+    with _report_before_command(emulated, SWITCH_ON):
+        await _reconnect_after(emulated, lambda: emulator.reboot(internet=False))
+        await emulator.wait_request(
+            "ReportZoneProperties", connection=number, zid=SWITCH_ON, count=2
+        )
+        await _call_light(hass, service, emulated.entity_id(SWITCH_ON))
+    await _wait_reconciled(emulated)
+
+    expected = [STATE_ON] if service == SERVICE_TURN_ON else [STATE_ON, STATE_OFF]
+    assert _shown(log, SWITCH_ON) == expected
+    assert emulator.zones[SWITCH_ON].lamp_on == (service == SERVICE_TURN_ON)
+
+
 @pytest.mark.parametrize(
     "emulator_options",
     [{"broadcast_before_reply": True}, {"broadcast_before_reply": False}],

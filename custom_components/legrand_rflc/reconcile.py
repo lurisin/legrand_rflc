@@ -276,8 +276,8 @@ class _Session:
     queue: deque[int] = field(default_factory=deque)
     in_flight: int | None = None
     confirmation: asyncio.Future[bool] | None = None
-    # Zones whose refresh request has been written.
-    requested: set[int] = field(default_factory=set)
+    # Refresh requests written per zone and not answered by a report yet.
+    outstanding: dict[int, int] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -291,7 +291,10 @@ class _Superseded:
     # The command's plan was on-then-off, and the Power it sets.
     on_then_off: bool
     power: bool
-    # The report, once it arrived and was kept back.
+    # How many of the zone's refresh reports were still on the way when
+    # the command was sent: those show the hub before it.
+    older: int = 1
+    # The last of them, once it arrived and was kept back.
     kept: Mapping[str, Any] | None = None
 
 
@@ -491,24 +494,30 @@ class Reconciler:
         reader.
         """
         properties = message.get(self._hub.PROPERTY_LIST)
+        if (session := self._session) is not None and session.outstanding.get(zid):
+            session.outstanding[zid] -= 1
         superseded = self._superseded.get(zid)
         if superseded is not None:
-            if superseded.kept is not None:
-                # A later report: newer than the one kept.
+            if superseded.older <= 0:
+                # Asked for after the command: newer than it.
                 del self._superseded[zid]
-            elif superseded.on_then_off or (
-                not isinstance(properties, Mapping)
-                or properties.get(self._hub.POWER) is not superseded.power
-            ):
-                # Older than the command, which changes the Power the hub
-                # believes, so its broadcast follows: writing this report
-                # would flap the state. Kept in case the command fails.
-                superseded.kept = message
-                return False
             else:
+                superseded.older -= 1
+                if superseded.on_then_off or (
+                    not isinstance(properties, Mapping)
+                    or properties.get(self._hub.POWER) is not superseded.power
+                ):
+                    # Older than the command, which changes the Power the
+                    # hub believes, so its broadcast follows: writing this
+                    # report would flap the state. Kept in case the
+                    # command fails.
+                    superseded.kept = message
+                    return False
                 # The command may change nothing the hub believes (no
                 # broadcast then): this report is the hub's word.
-                del self._superseded[zid]
+                superseded.kept = None
+                if superseded.older <= 0:
+                    del self._superseded[zid]
         if zid in self._in_doubt and not (
             isinstance(properties, Mapping) and entity.is_boot_default(properties)
         ):
@@ -595,10 +604,10 @@ class Reconciler:
         power = event.data.get(ATTR_SERVICE) == SERVICE_ALL_ON
         for zid, state in list(session.zones.items()):
             self._settle(zid)
-            if state == _NEW and zid in session.requested:
-                # Its report shows the hub before this command; the
-                # command's broadcast follows it.
-                self._superseded[zid] = _Superseded(False, power)
+            if state == _NEW and (older := session.outstanding.get(zid)):
+                # Its reports on the way show the hub before this command;
+                # the command's broadcast follows them.
+                self._superseded[zid] = _Superseded(False, power, older)
             if state in (_NEW, _HELD, _QUEUED):
                 self._release(session, zid)
         self._maybe_reconciled()
@@ -662,9 +671,11 @@ class Reconciler:
             )
         ):
             plan = _in_doubt_plan(off)
-        if state == _NEW and zid in session.requested:
-            # Its report is on the way and shows the hub before this command.
-            self._superseded[zid] = _Superseded(isinstance(plan, OnThenOff), not off)
+        if state == _NEW and (older := session.outstanding.get(zid)):
+            # Its reports on the way show the hub before this command.
+            self._superseded[zid] = _Superseded(
+                isinstance(plan, OnThenOff), not off, older
+            )
         self._release(session, zid)
         self._maybe_reconciled()
         return plan
@@ -1191,7 +1202,7 @@ class Reconciler:
         for zid in zids:
             if (session := self._session) is not None:
                 # send() writes before it can suspend.
-                session.requested.add(zid)
+                session.outstanding[zid] = session.outstanding.get(zid, 0) + 1
             await hub.send(hub.compose_report_zone_properties(zid))
 
     async def _async_wait_reports(self) -> list[int]:
