@@ -21,7 +21,7 @@ from homeassistant.helpers.entity import DeviceInfo
 
 from .const import COMMAND_TIMEOUT, DOMAIN, REASSERT_CONFIRM, LegrandRFLCConfigEntry
 from .hub import Hub, NotConnectedError
-from .reconcile import OnThenOff, Reconciler
+from .reconcile import ConfirmOn, OnThenOff, Reconciler
 
 _LOGGER: Final = logging.getLogger(__name__)
 
@@ -291,21 +291,43 @@ class _Switch(LightEntity):
                 result.exception()
 
     async def _async_set(self, message: dict, failed_key: str, power: bool) -> None:
-        """Send a command, as on-then-off if the Reconciler says so.
+        """Send a command as the Reconciler plans it.
 
-        The command ends the zone's hold or queued re-assert.
+        An off as on-then-off, and an on that waits for the hub to show the
+        zone on, while the zone's hub state is in doubt. The command ends
+        the zone's hold or queued re-assert.
         """
         plan = self._reconciler.command(self._zid, off=not power)
         ok = False
         try:
             if plan is None:
                 await self._async_command(message, failed_key)
+            elif isinstance(plan, ConfirmOn):
+                await self._async_confirmed_on(message, failed_key)
             else:
                 await self._async_on_then_off(plan, message, failed_key)
             ok = True
         finally:
             # Also when cancelled.
             self._reconciler.command_done(self._zid, ok=ok)
+
+    async def _async_confirmed_on(self, message: dict, failed_key: str) -> None:
+        """Send an on, then wait up to REASSERT_CONFIRM for the hub to show it.
+
+        For a zone the hub may believe off: an off sent before the hub's RF
+        task has run the on would cancel it (see ConfirmOn). Meanwhile an
+        off for the zone waits for the same Power true (Reconciler.command).
+        Only the on's own failure fails the command.
+        """
+        confirmation = self.expect_power_on()
+        self._reconciler.pending_on(self._zid, confirmation)
+        try:
+            await self._async_command(message, failed_key)
+            with contextlib.suppress(TimeoutError, OSError):
+                await asyncio.wait_for(asyncio.shield(confirmation), REASSERT_CONFIRM)
+        finally:
+            self._reconciler.pending_on_done(self._zid, confirmation)
+            self.forget_power_on(confirmation)
 
     async def _async_on_then_off(
         self, plan: OnThenOff, off_message: dict, failed_key: str
@@ -333,6 +355,8 @@ class _Switch(LightEntity):
             # reply.
             confirmation = self.expect_power_on()
             on = confirmation
+            # Another off meanwhile waits for this Power true.
+            self._reconciler.pending_on(self._zid, confirmation)
 
             async def handle(reply: Mapping) -> None:
                 error = hub.StatusError(reply)
@@ -352,6 +376,7 @@ class _Switch(LightEntity):
                 self._reconciler.command_sending(self._zid)
                 cancel = await hub.handle_send(handle, self.reassert_message())
             except OSError as err:  # NotConnectedError, or what the socket stored
+                self._reconciler.pending_on_done(self._zid, confirmation)
                 self.forget_power_on(confirmation)
                 raise self._not_connected() from err
         try:
@@ -367,6 +392,7 @@ class _Switch(LightEntity):
             if cancel is not None:
                 cancel()
             if own:
+                self._reconciler.pending_on_done(self._zid, confirmation)
                 self.forget_power_on(confirmation)
         if not confirmed:
             _LOGGER.warning(

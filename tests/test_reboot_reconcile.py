@@ -1134,6 +1134,99 @@ async def test_turn_on_during_a_hold_is_sent_and_ends_it(
     assert emulator.zones[DIMMER_ON].lamp_level == 100
 
 
+def _offs_sent(sent: list[tuple[float, dict]], zid: int) -> list[float]:
+    """Loop times at which the Hub wrote a SetZoneProperties Power false."""
+    return [
+        t
+        for t, message in sent
+        if message.get("Service") == "SetZoneProperties"
+        and message["ZID"] == zid
+        and message["PropertyList"] == {"Power": False}
+    ]
+
+
+@pytest.mark.parametrize("order", ["on-then-off", "overlapping-on-then-off"])
+async def test_off_after_an_on_during_a_hold_waits_for_the_hubs_power_true(
+    hass: HomeAssistant, emulated_rec: EmulatedIntegration, order: str
+) -> None:
+    """An on for a held zone, then an off: the off follows the hub's Power true.
+
+    The restarted hub believes the hall off, and its RF task is busy: the
+    reply comes first. The firmware's queued RAMP carries no target, so an
+    off written before the RF task ran the on would cancel it, and the hub
+    would drop every later off as same-state (Sources/RFM100_Tasks.c:
+    2065-2089, 2712-2735). The on waits until the hub shows the zone on;
+    an off issued meanwhile waits for the same Power true. The emulator
+    reads the target at request time, so only the write order shows it.
+    """
+    emulated = emulated_rec
+    emulator = emulated.emulator
+    hall = emulated.entity_id(SWITCH_ON)
+    await _first_session(emulated)
+    connection = await _reconnect_after(emulated, emulator.reboot)
+    await _wait_zones(emulated, {SWITCH_ON: HELD, DIMMER_ON: HELD})
+    sent = _record_sends(emulated)
+    shown_on = _record_power_on(emulated, SWITCH_ON)
+    emulator.rf_broadcast_delay = 0.1
+
+    if order == "on-then-off":
+        await _call_light(hass, SERVICE_TURN_ON, hall)
+        await _call_light(hass, SERVICE_TURN_OFF, hall)
+    else:
+        on = asyncio.create_task(_call_light(hass, SERVICE_TURN_ON, hall))
+        await emulator.wait_request(
+            "SetZoneProperties", connection=connection, zid=SWITCH_ON
+        )
+        await _call_light(hass, SERVICE_TURN_OFF, hall)
+        await on
+    emulator.rf_broadcast_delay = 0
+    lamp = emulator.zones[SWITCH_ON]
+    await emulator.wait_for(lambda: not lamp.lamp_on, what="lamp off")
+
+    offs = _offs_sent(sent, SWITCH_ON)
+    assert shown_on and offs
+    assert offs[0] > shown_on[0]
+    assert _zone_writes(emulated, connection, SWITCH_ON) == [
+        {"Power": True},
+        {"Power": False},
+    ]
+    await emulated.wait_states({SWITCH_ON: STATE_OFF})
+
+
+async def test_overlapping_offs_during_a_hold_wait_for_the_hubs_power_true(
+    hass: HomeAssistant, emulated_rec: EmulatedIntegration
+) -> None:
+    """A second off during the first one's step 1 waits for its Power true.
+
+    HA 2026.2 runs the two calls at once (one entity's calls are not
+    serialized there); a second off sent alone would be written before the
+    hub ran step 1.
+    """
+    emulated = emulated_rec
+    emulator = emulated.emulator
+    hall = emulated.entity_id(SWITCH_ON)
+    await _first_session(emulated)
+    connection = await _reconnect_after(emulated, emulator.reboot)
+    await _wait_zones(emulated, {SWITCH_ON: HELD, DIMMER_ON: HELD})
+    sent = _record_sends(emulated)
+    shown_on = _record_power_on(emulated, SWITCH_ON)
+    emulator.rf_broadcast_delay = 0.1
+
+    first = asyncio.create_task(_call_light(hass, SERVICE_TURN_OFF, hall))
+    await emulator.wait_request(
+        "SetZoneProperties", connection=connection, zid=SWITCH_ON
+    )
+    await _call_light(hass, SERVICE_TURN_OFF, hall)
+    await first
+    emulator.rf_broadcast_delay = 0
+    lamp = emulator.zones[SWITCH_ON]
+    await emulator.wait_for(lambda: not lamp.lamp_on, what="lamp off")
+
+    offs = _offs_sent(sent, SWITCH_ON)
+    assert shown_on and len(offs) == 2
+    assert min(offs) > shown_on[0]
+
+
 async def test_wall_switch_during_a_hold_wins(
     hass: HomeAssistant, emulated_setup: EmulatedIntegration
 ) -> None:
@@ -2070,6 +2163,46 @@ async def test_no_doubt_for_an_unreported_zone_without_a_proved_restart(
 
     assert _zone_writes(emulated, connection, zid) == [{"Power": False}]
     assert not emulator.zones[zid].lamp_on
+
+
+async def test_on_then_off_for_a_zone_in_doubt_waits_for_the_hubs_power_true(
+    hass: HomeAssistant, emulated_rec: EmulatedIntegration
+) -> None:
+    """An on, then an off, for a zone in doubt after the session is reconciled.
+
+    The hub believes the hall off since the boot. The on waits until the
+    hub shows the zone on, and the off goes after that, alone: the on's
+    Power true ended the doubt.
+    """
+    emulated = emulated_rec
+    emulator = emulated.emulator
+    hall = emulated.entity_id(SWITCH_ON)
+    await _first_session(emulated)
+    rule = _drop_reports(emulated, SWITCH_ON)
+    connection = await _reconnect_after(
+        emulated, lambda: emulator.reboot(internet=False)
+    )
+    await _wait_reconciled(emulated, 3)
+    rule.active = False
+    assert _in_doubt(emulated) == {SWITCH_ON}
+    sent = _record_sends(emulated)
+    shown_on = _record_power_on(emulated, SWITCH_ON)
+    emulator.rf_broadcast_delay = 0.1
+
+    await _call_light(hass, SERVICE_TURN_ON, hall)
+    await _call_light(hass, SERVICE_TURN_OFF, hall)
+    emulator.rf_broadcast_delay = 0
+    lamp = emulator.zones[SWITCH_ON]
+    await emulator.wait_for(lambda: not lamp.lamp_on, what="lamp off")
+
+    offs = _offs_sent(sent, SWITCH_ON)
+    assert shown_on and offs
+    assert offs[0] > shown_on[0]
+    assert _zone_writes(emulated, connection, SWITCH_ON) == [
+        {"Power": True},
+        {"Power": False},
+    ]
+    assert _in_doubt(emulated) == set()
 
 
 async def test_unreported_zone_judged_rebooted_is_in_doubt(

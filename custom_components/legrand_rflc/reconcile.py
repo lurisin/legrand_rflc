@@ -183,6 +183,17 @@ class OnThenOff:
 
 
 @dataclass(slots=True)
+class ConfirmOn:
+    """An on for a zone the hub may believe off (see light.py).
+
+    The command waits until the hub shows the zone on, and an off for the
+    zone meanwhile waits for the same Power true: queued in the hub's RF
+    task behind the on, the off would cancel it, because a queued message
+    carries no target (Sources/RFM100_Tasks.c:2065-2089, 2712-2735).
+    """
+
+
+@dataclass(slots=True)
 class RestartInfo:
     """What the integration knows about the hub's restarts."""
 
@@ -277,6 +288,11 @@ class _Superseded:
     kept: Mapping[str, Any] | None = None
 
 
+def _in_doubt_plan(off: bool) -> OnThenOff | ConfirmOn:
+    """The plan of an HA command for a zone whose hub state is in doubt."""
+    return OnThenOff() if off else ConfirmOn()
+
+
 def _shown_on(future: asyncio.Future[bool]) -> bool:
     """True if future (from expect_power_on) says the hub showed the zone on."""
     return (
@@ -344,6 +360,9 @@ class Reconciler:
         # session was reconciled. Kept across sessions until a hub frame
         # shows the zone.
         self._in_doubt: set[int] = set()
+        # Zone ID -> the Power true that an HA command for the zone waits
+        # for (a ConfirmOn, or step 1 of an on-then-off), while it waits.
+        self._pending_on: dict[int, asyncio.Future[bool]] = {}
         hub.on(hub.EVENT_AUTHENTICATED, self._on_authenticated)
         hub.on(hub.EVENT_DISCONNECTED, self._on_disconnected)
         hub.on(hub.EVENT_REPORT_ZONE_PROPERTIES, self._on_zone_report)
@@ -436,6 +455,7 @@ class Reconciler:
         self._superseded.pop(zid, None)
         self._settled.pop(zid, None)
         self._in_doubt.discard(zid)
+        self._pending_on.pop(zid, None)
         self._waiting.discard(zid)
         if not self._waiting:
             self._all_reported.set()
@@ -566,15 +586,29 @@ class Reconciler:
         self._maybe_reconciled()
 
     @callback
-    def command(self, zid: int, *, off: bool) -> OnThenOff | None:
+    def pending_on(self, zid: int, future: asyncio.Future[bool]) -> None:
+        """An HA command for zid waits for future (the hub showing it on)."""
+        self._pending_on[zid] = future
+
+    @callback
+    def pending_on_done(self, zid: int, future: asyncio.Future[bool]) -> None:
+        """The HA command for zid no longer waits for future."""
+        if self._pending_on.get(zid) is future:
+            del self._pending_on[zid]
+
+    @callback
+    def command(self, zid: int, *, off: bool) -> OnThenOff | ConfirmOn | None:
         """An HA command for zone zid is about to be sent; it ends a hold.
 
-        Return OnThenOff if an off must be sent as on-then-off: the zone is
-        held, its re-assert is queued or in flight, HA shows it on and it
-        has not reported yet in this unreconciled session, or it is in
-        doubt after a restart (HA showed it on and it did not report in the
-        session whose verdict for it was "rebooted", until a hub frame
-        shows it). Call
+        The zone's hub state is in doubt when it is held, its re-assert is
+        queued or in flight, HA shows it on and it has not reported yet in
+        this unreconciled session, or it is in doubt after a restart (HA
+        showed it on and it did not report in the session whose verdict
+        for it was "rebooted", until a hub frame shows it). Return
+        OnThenOff for an off in these states, and ConfirmOn for an on
+        (except during a re-assert, whose confirmation an off reuses).
+        While an HA command waits for the hub to show the zone on, an off
+        reuses that wait and an on is sent as it is. Call
         command_sending() just before each of its messages is written, and
         command_done() when the command ends.
         """
@@ -582,22 +616,27 @@ class Reconciler:
         if superseded is not None and superseded.kept is not None:
             # Kept back for an earlier command: older than this one.
             del self._superseded[zid]
+        pending = self._pending_on.get(zid)
+        if pending is not None and not pending.done():
+            # An HA command waits for the hub to show the zone on: an off
+            # sent now could cancel that on in the hub's RF queue.
+            return OnThenOff(pending) if off else None
         # Only a hub frame ends the doubt: a command that fails leaves it.
         doubt = zid in self._in_doubt
         session = self._session
         if session is None or (state := session.zones.get(zid)) is None:
-            return OnThenOff() if off and doubt else None
+            return _in_doubt_plan(off) if doubt else None
         if state == _REASSERTING:
             return OnThenOff(session.confirmation) if off else None
         if state == _DONE:
-            return OnThenOff() if off and doubt else None
+            return _in_doubt_plan(off) if doubt else None
         entity = self._entities.get(zid)
         plan = None
-        if off and (doubt or state != _NEW or (entity is not None and entity.is_on)):
-            plan = OnThenOff()
+        if doubt or state != _NEW or (entity is not None and entity.is_on):
+            plan = _in_doubt_plan(off)
         if state == _NEW and zid in session.requested:
             # Its report is on the way and shows the hub before this command.
-            self._superseded[zid] = _Superseded(plan is not None, not off)
+            self._superseded[zid] = _Superseded(isinstance(plan, OnThenOff), not off)
         self._release(session, zid)
         self._maybe_reconciled()
         return plan

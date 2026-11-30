@@ -239,6 +239,8 @@ Only a "restarted" verdict makes the integration send anything. In every other c
 
 An "off" for a held zone, for one whose re-assert is still pending, or, after a reconnection, for a zone shown on that has not answered the refresh yet, and, after a restart, for a zone shown on that never answered the refresh (until the hub shows that zone again), is sent as **on, then off**: the integration turns the zone on, waits until the hub shows it on (up to 10 seconds), and then sends the off, so that the hub transmits it. If the lamp was really off, it can **blink briefly**.
 
+An "on" for such a zone is sent as it is, but it ends only once the hub shows the zone on (normally at once, at most 10 seconds later), and an "off" sent meanwhile waits for the same. The hub's radio task reads a zone's target only when it gets to it, so an off that arrives before it has sent the on would cancel the on, and the hub would then drop every later off.
+
 ### Limits
 
 - **An off at a wall switch can be reversed.** If someone turns a lamp off at its wall switch while Home Assistant is disconnected, and the hub restarts during that outage (before or after the press), Home Assistant never sees that off: the hub reports the zone off like every other zone after a restart, and the integration turns the lamp back on.
