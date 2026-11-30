@@ -2316,3 +2316,37 @@ async def test_a_light_created_after_the_watchdog_is_not_marked(
     assert not any(
         "not created" in message for message in _records(caplog, RECONCILE_LOGGER)
     )
+
+
+async def test_a_reply_after_the_watchdog_and_the_verdict_is_shown_as_reported(
+    hass: HomeAssistant,
+    hass_storage: dict[str, Any],
+    emulated_setup: EmulatedIntegration,
+    restarter: Restarter,
+) -> None:
+    """Limit (README): no internet, so R2 decides at once; the light
+    platform's replies come only after VERDICT_CAP without any reply, on a
+    connection that stays up. The session is reconciled by then: the lights
+    are created as the hub reports them (off), and nothing is re-asserted."""
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    saved = await _saved_session(hass_storage, emulated)
+    await restarter.stop(power_cut={"storage": hass_storage, "stored": saved})
+    await emulator.reboot(internet=False)
+    hub_connection = len(emulator.connections) + 2
+    rule = emulator.hold_replies(
+        lambda c, request: c == hub_connection
+        and request.get("Service") == "ReportZoneProperties"
+    )
+    authenticated = emulated.event_count(Hub.EVENT_AUTHENTICATED)
+    with patch.object(reconcile_module, "VERDICT_CAP", SHORT_CAP):
+        assert await restarter.start(wait=False)
+        await emulated.wait_hub_event(Hub.EVENT_AUTHENTICATED, authenticated + 1)
+        await _wait_reconciled(emulated, timeout=3.0)
+        assert _reconciler(emulated).restart_info.verdict == reboot.REBOOTED
+        await emulator.release_replies(rule)
+        await emulated.wait_states(
+            {SWITCH_ON: STATE_OFF, DIMMER_ON: STATE_OFF}, timeout=3.0
+        )
+    assert _set_zone_requests(emulated, hub_connection) == []
+    assert emulator.zones[SWITCH_ON].lamp_on
