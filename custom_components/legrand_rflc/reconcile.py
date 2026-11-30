@@ -47,9 +47,11 @@ level, which needs a command since the boot, Sources/Socket_Task.c:
 10236-10247, though maybe one that sent no RF, Sources/RFM100_Tasks.c:
 2730-2749). Once both the verdict and the zone's report are known:
 rebooted queues a re-assert, not_rebooted and unknown apply the report.
-Newer information ends a hold or a queued re-assert and wins: a
-ZonePropertiesChanged for the zone that carries Power (all_on/all_off
-included) or an HA command for the zone.
+Newer information ends a hold or a queued re-assert and wins: HA's own
+all_on/all_off when it is called (EVENT_CALL_SERVICE is fired before the
+service handler writes TriggerRampAllCommand), an HA command for the
+zone, or a ZonePropertiesChanged for the zone that carries Power (a wall
+switch, another client).
 
 The hub answers in request order (Sources/Socket_Task.c:3258-3303), so a
 refresh report asked for before an HA command shows the hub before that
@@ -94,7 +96,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Final, Protocol
 
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.const import ATTR_DOMAIN, ATTR_SERVICE, EVENT_CALL_SERVICE
+from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.util import dt as dt_util
 
 from . import reboot
@@ -106,6 +109,7 @@ from .const import (
     VERDICT_CAP,
 )
 from .hub import Hub
+from .services import SERVICE_ALL_OFF, SERVICE_ALL_ON
 
 if TYPE_CHECKING:
     from .const import LegrandRFLCConfigEntry
@@ -276,6 +280,15 @@ def _shown_on(future: asyncio.Future[bool]) -> bool:
     )
 
 
+@callback
+def _is_ramp_all(data: Mapping[str, Any]) -> bool:
+    """EVENT_CALL_SERVICE filter: this integration's all_on or all_off."""
+    return data.get(ATTR_DOMAIN) == DOMAIN and data.get(ATTR_SERVICE) in (
+        SERVICE_ALL_ON,
+        SERVICE_ALL_OFF,
+    )
+
+
 class Reconciler:
     """Refresh the light zones after authentication; handle hub restarts."""
 
@@ -327,6 +340,11 @@ class Reconciler:
         # ReportSystemProperties reply carries the request's ID.
         hub.on(hub.EVENT_BROADCAST, self._on_marker_frame)
         hub.on(hub.EVENT_REPORT_SYSTEM_PROPERTIES, self._on_marker_frame)
+        # HA fires it before it runs the service, so before the
+        # TriggerRampAllCommand is written.
+        entry.async_on_unload(
+            hass.bus.async_listen(EVENT_CALL_SERVICE, self._on_ramp_all, _is_ramp_all)
+        )
 
     # ---- restart info ----
 
@@ -499,6 +517,33 @@ class Reconciler:
         if session.zones.get(zid) in (_NEW, _HELD, _QUEUED):
             self._release(session, zid)
             self._maybe_reconciled()
+
+    @callback
+    def _on_ramp_all(self, event: Event) -> None:
+        """HA's all_on or all_off is about to be written: it ends every hold.
+
+        Its multicast is unconditional (Sources/Socket_Task.c:10976-10985),
+        so every lamp follows it and the hub believes it. The zones are
+        released now rather than when its per-zone broadcasts are read: a
+        re-assert popped, or a verdict or a report read, before those would
+        be sent after it, and the hub handles requests in order
+        (Sources/Socket_Task.c:3258-3303). Every zone is settled now too:
+        near a connection loss HA cannot tell whether the hub handled it,
+        and a re-assert after an All Off it did handle would turn a lamp
+        back on.
+        """
+        if (session := self._session) is None:
+            return
+        power = event.data.get(ATTR_SERVICE) == SERVICE_ALL_ON
+        for zid, state in list(session.zones.items()):
+            self._settle(zid)
+            if state == _NEW and zid in session.requested:
+                # Its report shows the hub before this command; the
+                # command's broadcast follows it.
+                self._superseded[zid] = _Superseded(False, power)
+            if state in (_NEW, _HELD, _QUEUED):
+                self._release(session, zid)
+        self._maybe_reconciled()
 
     @callback
     def command(self, zid: int, *, off: bool) -> OnThenOff | None:

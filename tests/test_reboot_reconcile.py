@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import patch
@@ -1269,6 +1269,285 @@ async def test_all_on_during_a_hold_ends_the_holds(
         "127.0.0.1: the hub restarted (tier R3) and forgot the zone states; "
         "re-asserted: none; failed: none"
     ]
+
+
+class _Latency:
+    """Network latency both ways once a connection is authenticated.
+
+    Each request reaches the hub's handler up seconds after HA wrote it,
+    and each frame of the hub reaches HA down seconds after the hub sent
+    it, in order. The hub itself answers at once. on_processed(conn,
+    request), if set, runs once the hub has handled a request.
+    """
+
+    def __init__(self, emulator: LC7001Emulator, up: float, down: float) -> None:
+        self._emulator = emulator
+        self._up = up
+        self._down = down
+        self._tasks: list[asyncio.Task[None]] = []
+        self._queues: dict[int, asyncio.Queue[tuple[float, bytes]]] = {}
+        self.on_processed: Callable[[Any, dict[str, Any]], None] | None = None
+        self._write = emulator._write  # noqa: SLF001
+        self._process = emulator._process  # noqa: SLF001
+        emulator._write = self._delayed_write  # type: ignore[method-assign]  # noqa: SLF001
+        emulator._process = self._delayed_process  # type: ignore[method-assign]  # noqa: SLF001
+
+    async def _delayed_write(self, conn: Any, data: bytes) -> bool:
+        if conn.authenticated_at is None or not conn.json_enabled:
+            return await self._write(conn, data)
+        loop = asyncio.get_running_loop()
+        if (queue := self._queues.get(conn.number)) is None:
+            queue = self._queues[conn.number] = asyncio.Queue()
+
+            async def deliver() -> None:
+                while True:
+                    due, frame = await queue.get()
+                    if (delay := due - loop.time()) > 0:
+                        await asyncio.sleep(delay)
+                    await self._write(conn, frame)
+
+            self._tasks.append(loop.create_task(deliver()))
+        queue.put_nowait((loop.time() + self._down, data))
+        return True
+
+    async def _delayed_process(self, conn: Any, request: dict[str, Any]) -> None:
+        if conn.authenticated_at is not None:
+            await asyncio.sleep(self._up)
+        await self._process(conn, request)
+        if self.on_processed is not None:
+            self.on_processed(conn, request)
+
+    async def close(self) -> None:
+        self._emulator._write = self._write  # type: ignore[method-assign]  # noqa: SLF001
+        self._emulator._process = self._process  # type: ignore[method-assign]  # noqa: SLF001
+        for task in self._tasks:
+            task.cancel()
+        await asyncio.gather(*self._tasks, return_exceptions=True)
+
+
+def _ramp_all_order(
+    emulated: EmulatedIntegration, connection: int
+) -> list[tuple[str, int | None]]:
+    """SetZoneProperties and TriggerRampAllCommand requests, in order."""
+    return [
+        (frame.message["Service"], frame.message.get("ZID"))
+        for frame in emulated.emulator.requests(connection=connection)
+        if frame.message["Service"] in ("SetZoneProperties", "TriggerRampAllCommand")
+    ]
+
+
+def _lose_ramp_all_broadcast(emulator: LC7001Emulator, zid: int) -> Any:
+    """The hub drops zid's per-zone frame of TriggerRampAllCommand.
+
+    The firmware drops frames when its transmit pools run out
+    (Sources/Socket_Task.c:1606, 1637-1650).
+    """
+    handle = emulator._handle_TriggerRampAllCommand  # noqa: SLF001
+
+    def lossy_handle(conn: Any, request: Any, reply: Any) -> Any:
+        actions = handle(conn, request, reply)
+        if actions is None:
+            return None
+        ramp_all = actions.before
+        broadcast = emulator.broadcast
+
+        async def drop(message: Mapping[str, Any]) -> None:
+            if message.get("ZID") != zid:
+                await broadcast(message)
+
+        async def lossy() -> None:
+            with patch.object(emulator, "broadcast", drop):
+                for action in ramp_all:
+                    await action()
+
+        actions.before = [lossy]
+        return actions
+
+    return patch.object(emulator, "_handle_TriggerRampAllCommand", lossy_handle)
+
+
+async def _call_ramp_all(hass: HomeAssistant, service: str) -> None:
+    await hass.services.async_call(DOMAIN, service, {}, blocking=True)
+
+
+async def test_all_off_during_the_reasserts_is_not_undone(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """All Off while the hall's re-assert is on its way back: all stay off.
+
+    The hub restarted without internet (R2). HA calls All Off once the hub
+    has handled the hall's re-assert, before its frames reach HA; the
+    lounge's re-assert is still queued. The All Off ends it before the
+    TriggerRampAllCommand is written: a re-assert sent after that would be
+    handled after it and turn the lounge back on.
+    """
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    await _first_session(emulated)
+    latency = _Latency(emulator, 0.002, 0.002)
+    calls: list[asyncio.Task[None]] = []
+    number = len(emulator.connections) + 1
+
+    def after(conn: Any, request: dict[str, Any]) -> None:
+        if (
+            not calls
+            and conn.number == number
+            and request.get("Service") == "SetZoneProperties"
+            and request.get("ZID") == SWITCH_ON
+        ):
+            calls.append(hass.async_create_task(_call_ramp_all(hass, "all_off")))
+
+    latency.on_processed = after
+    try:
+        connection = await _reconnect_after(
+            emulated, lambda: emulator.reboot(internet=False)
+        )
+        await emulated.wait_until(lambda: bool(calls), what="All Off called")
+        await calls[0]
+        await _wait_reconciled(emulated)
+        await emulated.wait_states(dict.fromkeys(SHOWN, STATE_OFF))
+    finally:
+        await latency.close()
+
+    assert _ramp_all_order(emulated, connection) == [
+        ("SetZoneProperties", SWITCH_ON),
+        ("TriggerRampAllCommand", None),
+    ]
+    assert not any(zone.lamp_on for zone in emulator.zones.values())
+
+
+async def test_all_off_during_a_hold_when_the_verdict_crosses_it(
+    hass: HomeAssistant,
+    emulated_setup: EmulatedIntegration,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The minute tick proving the restart (R3) crosses an All Off.
+
+    The zones are held; HA has written the All Off when the hub sends its
+    minute frames, which reach HA before the All Off's per-zone frames. The
+    All Off already ended the holds, so the verdict queues nothing.
+    """
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    await _first_session(emulated)
+    latency = _Latency(emulator, 0.002, 0.002)
+    try:
+        connection = await _reconnect_after(emulated, emulator.reboot)
+        await _wait_zones(emulated, {SWITCH_ON: HELD, DIMMER_ON: HELD})
+        call = hass.async_create_task(_call_ramp_all(hass, "all_off"))
+        await emulator.wait_request("TriggerRampAllCommand", connection=connection)
+        await emulator.minute()
+        await call
+        await _wait_reconciled(emulated)
+        await emulated.wait_states(dict.fromkeys(SHOWN, STATE_OFF))
+    finally:
+        await latency.close()
+
+    assert _ramp_all_order(emulated, connection) == [("TriggerRampAllCommand", None)]
+    assert not any(zone.lamp_on for zone in emulator.zones.values())
+    assert _records(caplog, RECONCILE_LOGGER) == [
+        "127.0.0.1: the hub restarted (tier R3) and forgot the zone states; "
+        "re-asserted: none; failed: none"
+    ]
+
+
+@pytest.mark.parametrize("service", ["all_off", "all_on"])
+async def test_ramp_all_crossing_a_report_after_a_restart(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration, service: str
+) -> None:
+    """The hall's report, asked for before All On / All Off, crosses it.
+
+    The restart is known (R2) before the hall reports. Its report shows
+    the hub before the command, so it is kept back: it neither queues a
+    re-assert after the command nor shows the hall off for a moment.
+    """
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    await _first_session(emulated)
+    held = _hold_switch_reports(emulated)
+    latency = _Latency(emulator, 0.002, 0.002)
+    log = StateLog(hass, emulated)
+    try:
+        with patch.object(reconcile_module, "REFRESH_RETRY", LONG_RETRY):
+            connection = await _reconnect_after(
+                emulated, lambda: emulator.reboot(internet=False)
+            )
+            await _wait_zones(emulated, {SWITCH_ON: "new", DIMMER_ON: DONE})
+            await emulated.wait_until(
+                lambda: _reconciler(emulated)._worker_task is None,  # noqa: SLF001
+                what="the lounge re-asserted",
+            )
+            log.changes.clear()
+            call = hass.async_create_task(_call_ramp_all(hass, service))
+            await emulator.wait_request("TriggerRampAllCommand", connection=connection)
+            # The report the hub owed from before the command leaves now.
+            await emulator.release_replies(held)
+            await call
+            await _wait_reconciled(emulated)
+            expected = STATE_ON if service == "all_on" else STATE_OFF
+            await emulated.wait_states(dict.fromkeys(SHOWN, expected))
+    finally:
+        await latency.close()
+
+    assert _ramp_all_order(emulated, connection) == [
+        ("SetZoneProperties", DIMMER_ON),
+        ("TriggerRampAllCommand", None),
+    ]
+    lamps = {zone.lamp_on for zone in emulator.zones.values()}
+    assert lamps == {service == "all_on"}
+    assert log.states(SWITCH_ON) == ([] if service == "all_on" else [STATE_OFF])
+
+
+async def test_all_off_during_a_hold_with_a_lost_broadcast(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """The hub drops the hall's per-zone frame of an All Off during a hold.
+
+    The All Off ended the hold when it was called, so the verdict does not
+    re-assert the hall. HA keeps showing it on until its next frame.
+    """
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    await _first_session(emulated)
+    connection = await _reconnect_after(emulated, emulator.reboot)
+    await _wait_zones(emulated, {SWITCH_ON: HELD, DIMMER_ON: HELD})
+    with _lose_ramp_all_broadcast(emulator, SWITCH_ON):
+        await _call_ramp_all(hass, "all_off")
+    await emulator.minute()
+    await _wait_reconciled(emulated)
+
+    assert _ramp_all_order(emulated, connection) == [("TriggerRampAllCommand", None)]
+    assert not any(zone.lamp_on for zone in emulator.zones.values())
+    assert emulated.states() == {
+        SWITCH_ON: STATE_ON,
+        DIMMER_ON: STATE_OFF,
+        ZONE_OFF: STATE_OFF,
+    }
+
+
+async def test_all_off_with_a_lost_broadcast_then_a_drop(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """As above, and the connection drops before the verdict.
+
+    The All Off settled every zone in that session, so the next one judges
+    them against it: the restart before it re-asserts nothing.
+    """
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    await _first_session(emulated)
+    await _reconnect_after(emulated, emulator.reboot)
+    await _wait_zones(emulated, {SWITCH_ON: HELD, DIMMER_ON: HELD})
+    with _lose_ramp_all_broadcast(emulator, SWITCH_ON):
+        await _call_ramp_all(hass, "all_off")
+    with patch.object(reconcile_module, "VERDICT_CAP", MEDIUM_CAP):
+        connection = await _outage(emulated)
+        await emulator.minute()
+        await _wait_reconciled(emulated, 3)
+
+    assert _set_zone_requests(emulated, connection) == []
+    assert not any(zone.lamp_on for zone in emulator.zones.values())
+    assert emulated.states() == dict.fromkeys(SHOWN, STATE_OFF)
 
 
 async def test_echo_without_power_does_not_end_a_hold(
