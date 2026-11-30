@@ -463,28 +463,32 @@ class Reconciler:
 
     @callback
     def register(self, zid: int, entity: ZoneEntity) -> None:
-        """Refresh zone zid, shown by entity, after every authentication."""
+        """Refresh zone zid, shown by entity, after every authentication.
+
+        An entity added again during a session (HA does so when its entity
+        id changes) takes up the zone's state in that session.
+        """
         self._entities[zid] = entity
-        if self._session is not None:
+        if (session := self._session) is not None and zid not in session.zones:
             # Created from a report of this session: nothing to hold.
-            self._session.zones[zid] = _DONE
+            session.zones[zid] = _DONE
             self._settle(zid)
 
     @callback
     def unregister(self, zid: int) -> None:
-        """Stop refreshing zone zid."""
+        """Stop refreshing zone zid.
+
+        The zone keeps its state in the session (a hold, a queued
+        re-assert, what settled it, a doubt), for an entity added again:
+        the verdict or the cap still decides it, and a re-assert is sent
+        only to a registered entity.
+        """
         self._entities.pop(zid, None)
         self._superseded.pop(zid, None)
-        self._settled.pop(zid, None)
-        self._in_doubt.discard(zid)
         self._pending_on.pop(zid, None)
         self._waiting.discard(zid)
         if not self._waiting:
             self._all_reported.set()
-        if (session := self._session) is not None:
-            self._release(session, zid)
-            session.zones.pop(zid, None)
-            self._maybe_reconciled()
 
     @callback
     def zone_report(self, entity: ZoneEntity, zid: int, message: Mapping) -> bool:
@@ -1254,6 +1258,8 @@ class Reconciler:
             zid = session.queue.popleft()
             entity = self._entities.get(zid)
             if entity is None:
+                # Removed meanwhile.
+                session.zones[zid] = _DONE
                 continue
             session.zones[zid] = _REASSERTING
             session.in_flight = zid
@@ -1265,6 +1271,10 @@ class Reconciler:
                 return
             session.in_flight = None
             session.zones[zid] = _DONE
+            if self._entities.get(zid) is not entity:
+                # Removed meanwhile: its outcome is nobody's.
+                _LOGGER.debug("%s: re-assert abandoned", entity.entity_id)
+                continue
             if failure is None:
                 self._settle(zid)
             else:

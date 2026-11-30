@@ -1264,6 +1264,61 @@ async def test_overlapping_offs_during_a_hold_wait_for_the_hubs_power_true(
     assert min(offs) > shown_on[0]
 
 
+async def test_light_added_again_during_a_hold_keeps_its_hold(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """HA removes and adds the same light again, as when its entity id changes.
+
+    The hall is held when that happens; the verdict then re-asserts it, so
+    that a later off from HA reaches the lamp.
+    """
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    hall = emulator.zones[SWITCH_ON]
+    await _first_session(emulated)
+    connection = await _reconnect_after(emulated, emulator.reboot)
+    await _wait_zones(emulated, {SWITCH_ON: HELD, DIMMER_ON: HELD})
+    entity = _reconciler(emulated)._entities[SWITCH_ON]  # noqa: SLF001
+    await entity.async_will_remove_from_hass()
+    await entity.async_added_to_hass()
+    assert _session_zones(emulated) == {
+        SWITCH_ON: HELD,
+        DIMMER_ON: HELD,
+        ZONE_OFF: DONE,
+    }
+
+    await emulator.minute()
+    await _wait_reconciled(emulated)
+
+    assert _set_zone_requests(emulated, connection) == [
+        (SWITCH_ON, {"Power": True}),
+        (DIMMER_ON, {"Power": True, "PowerLevel": LEVEL}),
+    ]
+    assert hall.power
+    await _call_light(hass, SERVICE_TURN_OFF, emulated.entity_id(SWITCH_ON))
+    assert not hall.lamp_on
+
+
+async def test_light_removed_during_its_reassert_is_not_reported(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """A light removed while its re-assert waits: neither done nor failed."""
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    await _first_session(emulated)
+    emulator.rf_broadcast_delay = 0.1  # keeps the first re-assert in flight
+    await _reconnect_after(emulated, lambda: emulator.reboot(internet=False))
+    await _wait_zones(emulated, {SWITCH_ON: REASSERTING, DIMMER_ON: QUEUED})
+    entity = _reconciler(emulated)._entities[SWITCH_ON]  # noqa: SLF001
+    await entity.async_will_remove_from_hass()
+    emulator.rf_broadcast_delay = 0
+    await _wait_reconciled(emulated, 3)
+
+    info = _reconciler(emulated).restart_info
+    assert info.reasserted_zones == [emulated.entity_id(DIMMER_ON)]
+    assert info.failed_reasserts == []
+
+
 async def test_wall_switch_during_a_hold_wins(
     hass: HomeAssistant, emulated_setup: EmulatedIntegration
 ) -> None:
