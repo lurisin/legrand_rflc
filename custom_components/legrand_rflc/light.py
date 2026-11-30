@@ -340,9 +340,11 @@ class _Switch(LightEntity):
         message carries no target (Sources/RFM100_Tasks.c:2083-2089). So
         the off is sent only once the hub has shown the zone on: a
         ZonePropertiesChanged with Power true, or a report with Power true
-        (the hub already believed it on, so the off will transmit). The
-        in-flight re-assert's confirmation is reused instead of a second
-        on. Bounded by REASSERT_CONFIRM + COMMAND_TIMEOUT.
+        (the hub already believed it on, so the off will transmit). A
+        Power true already on its way (the in-flight re-assert's, or that of
+        an HA command for the zone that waits for it) is reused instead of
+        a second on, and the step 1 sent here is registered for the same
+        reuse. Bounded by REASSERT_CONFIRM + COMMAND_TIMEOUT.
         """
         hub = self._hub
         if not hub.authenticated:

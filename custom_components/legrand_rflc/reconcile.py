@@ -189,8 +189,10 @@ class ZoneEntity(Protocol):
 class OnThenOff:
     """An off that must be sent as on-then-off (see light.py).
 
-    confirmation is the in-flight re-assert's future, to wait for instead
-    of sending step 1 again; None: send step 1.
+    confirmation is the future of a Power true already on its way, to
+    wait for instead of sending step 1 again: the in-flight re-assert's,
+    or that of an HA command for the zone that waits for it (a ConfirmOn,
+    or another off's step 1). None: send step 1.
     """
 
     confirmation: asyncio.Future[bool] | None = None
