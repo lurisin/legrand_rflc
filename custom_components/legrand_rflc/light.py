@@ -269,6 +269,8 @@ class _Switch(LightEntity):
         cancel: Callable[[], None] | None = None
         try:
             try:
+                # Nothing yields before the write: the zone is settled first.
+                self._reconciler.command_sending(self._zid)
                 cancel = await hub.handle_send(handle, message)
             except OSError as err:  # NotConnectedError, or what the socket stored
                 raise self._not_connected() from err
@@ -347,6 +349,7 @@ class _Switch(LightEntity):
                     )
 
             try:
+                self._reconciler.command_sending(self._zid)
                 cancel = await hub.handle_send(handle, self.reassert_message())
             except OSError as err:  # NotConnectedError, or what the socket stored
                 self.forget_power_on(confirmation)

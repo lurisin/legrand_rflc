@@ -1627,7 +1627,8 @@ async def test_drop_during_a_reassert_keeps_the_baseline(
 # ---- zones settled in a session that dropped ----
 #
 # A zone that an unreconciled session settled (report applied, Power
-# broadcast, HA command, re-assert confirmed) is judged in the next session
+# broadcast, HA command that wrote a message, re-assert confirmed) is
+# judged in the next session
 # against that session, not against the baseline: a restart before it says
 # nothing about what the hub knows of the zone since.
 
@@ -1715,6 +1716,146 @@ async def test_zone_settled_before_a_drop_takes_the_hubs_report(
         f"that last showed these zones (no proof within {MEDIUM_CAP} s); its "
         f"report wins, nothing is re-asserted; shown as reported: {porch_id}"
     ) in _records(caplog, RECONCILE_LOGGER)
+
+
+def _lose_set_zone(emulated: EmulatedIntegration, zid: int) -> Any:
+    """The hub never receives a SetZoneProperties for zid (a stalled network)."""
+    emulator = emulated.emulator
+    process = emulator._process  # noqa: SLF001
+
+    async def lose(conn: Any, request: dict[str, Any]) -> None:
+        if request.get("Service") == "SetZoneProperties" and request.get("ZID") == zid:
+            return
+        await process(conn, request)
+
+    return patch.object(emulator, "_process", lose)
+
+
+async def test_off_that_wrote_nothing_leaves_the_zone_to_the_baseline(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration
+) -> None:
+    """An off waiting for the re-assert's confirmation has sent nothing.
+
+    The hall's re-assert never reaches the hub, and the connection drops
+    while an off from HA waits for its confirmation. The off fails having
+    written nothing, so the hall was not settled in that session: the next
+    one judges it against the baseline, finds the same restart and
+    re-asserts it, instead of showing it off at the cap while it is lit.
+    """
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    hall = emulator.zones[SWITCH_ON]
+    reconciler = _reconciler(emulated)
+    await _first_session(emulated)
+    plans: list[Any] = []
+    command = reconciler.command
+
+    def recording(zid: int, *, off: bool) -> Any:
+        plans.append(plan := command(zid, off=off))
+        return plan
+
+    lose = _lose_set_zone(emulated, SWITCH_ON)
+    lose.start()
+
+    async def drop() -> None:
+        await emulator.drop()
+        lose.stop()
+
+    with (
+        patch.object(reconcile_module, "VERDICT_CAP", MEDIUM_CAP),
+        patch.object(reconciler, "command", recording),
+    ):
+        first = await _reconnect_after(
+            emulated, lambda: emulator.reboot(internet=False)
+        )
+        await _wait_zones(emulated, {SWITCH_ON: REASSERTING})
+        call = asyncio.create_task(
+            _call_light(hass, SERVICE_TURN_OFF, emulated.entity_id(SWITCH_ON))
+        )
+        await emulated.wait_until(lambda: bool(plans), what="the off planned")
+        assert plans[0].confirmation is not None  # waits for the re-assert's
+        connection = await _reconnect_after(emulated, drop)
+        with pytest.raises(HomeAssistantError) as error:
+            await call
+        await _wait_reconciled(emulated, 3)
+
+    assert error.value.translation_key == "not_connected"
+    assert _set_zone_requests(emulated, first) == [(SWITCH_ON, {"Power": True})]
+    assert _set_zone_requests(emulated, connection) == [
+        (SWITCH_ON, {"Power": True}),
+        (DIMMER_ON, {"Power": True, "PowerLevel": LEVEL}),
+    ]
+    assert hall.lamp_on and hall.power
+    assert emulated.states() == SHOWN
+
+
+def _is_hall_off(message: dict[str, Any]) -> bool:
+    return (
+        message.get("Service") == "SetZoneProperties"
+        and message.get("ZID") == SWITCH_ON
+        and message.get("PropertyList") == {"Power": False}
+    )
+
+
+@pytest.mark.parametrize("how", ["send_raises", "send_returns_after_drop"])
+async def test_off_cut_off_after_its_write_settles_the_zone(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration, how: str
+) -> None:
+    """An off that reached the hub, then a drop: not turned back on.
+
+    During a hold, an off for the hall goes as on-then-off; the hub never
+    shows step 1, so the off goes after REASSERT_CONFIRM and turns the lamp
+    off. Then the send fails after the write, or returns only after the
+    drop. The zone was settled before its first message was written, so
+    the next session judges it against the dropped one (no proof: the
+    report wins at the cap) and sends nothing for it.
+    """
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    hub = emulated.hub
+    hall = emulator.zones[SWITCH_ON]
+    await _first_session(emulated)
+    with patch.object(reconcile_module, "VERDICT_CAP", MEDIUM_CAP):
+        await _reconnect_after(emulated, emulator.reboot)  # R3 pending
+        await _wait_zones(emulated, {SWITCH_ON: HELD, DIMMER_ON: HELD})
+        send = hub.send
+        number = len(emulator.connections)
+        disconnects = emulated.event_count("disconnected")
+
+        async def cut_off(message: dict[str, Any]) -> None:
+            await send(message)
+            if not _is_hall_off(message):
+                return
+            await emulator.wait_for(lambda: not hall.lamp_on, what="hall off")
+            if how == "send_raises":
+                raise ConnectionResetError("drain failed after the write")
+            await emulator.drop()
+            await emulated.wait_hub_event("disconnected", disconnects + 1)
+
+        error: str | None = None
+        with (
+            _broadcast_for(emulator, SWITCH_ON, None),
+            patch.object(hub, "send", cut_off),
+        ):
+            try:
+                await _call_light(hass, SERVICE_TURN_OFF, emulated.entity_id(SWITCH_ON))
+            except HomeAssistantError as err:
+                error = err.translation_key
+        if how == "send_raises":
+            assert error == "not_connected"
+            connection = await _reconnect_after(emulated, emulator.drop)
+        else:
+            connection = number + 1
+            await emulator.wait_authenticated(connection)
+            await emulated.wait_hub_event("authenticated", 3)
+        await emulator.minute()
+        await _wait_reconciled(emulated, 3)
+
+    assert _set_zone_requests(emulated, connection) == [
+        (DIMMER_ON, {"Power": True, "PowerLevel": LEVEL})
+    ]
+    assert not hall.lamp_on
+    assert emulated.state(SWITCH_ON) == STATE_OFF
 
 
 @pytest.mark.parametrize("tier", ["R3", "R1", "R2"])

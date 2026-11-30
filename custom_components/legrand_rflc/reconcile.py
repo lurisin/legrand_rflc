@@ -24,8 +24,9 @@ read into a reboot.Marker.
   is unconditional). Once reconciled, the session is trusted and its frames
   update the baseline live (a sync within the boot is an update).
 * A zone that such a dropped session settled (a report applied, a
-  ZonePropertiesChanged with Power, an HA command, a re-assert confirmed)
-  is judged in the next session against that session instead, with one
+  ZonePropertiesChanged with Power, an HA command that wrote a message, a
+  re-assert confirmed) is judged in the next session against that session
+  instead, with one
   _Judge per such session: a restart before it says nothing about what the
   hub knows of the zone since. "not_rebooted" (and R0) against the baseline
   holds for these too; an undecided judge at the cap lets the report win.
@@ -302,8 +303,8 @@ class Reconciler:
         self._session: _Session | None = None
         # Zone ID -> candidate of the last unreconciled session in which
         # HA settled the zone (a report applied, a Power broadcast, an HA
-        # command, a re-assert confirmed); cleared once a session is
-        # reconciled.
+        # command that wrote a message, a re-assert confirmed); cleared once
+        # a session is reconciled.
         self._settled: dict[int, tuple[reboot.Marker, int]] = {}
         self._report: _Report | None = None
         self._sessions = 0
@@ -506,6 +507,7 @@ class Reconciler:
         Return OnThenOff if an off must be sent as on-then-off: the zone is
         held, its re-assert is queued or in flight, or HA shows it on and
         it has not reported yet in this unreconciled session. Call
+        command_sending() just before each of its messages is written, and
         command_done() when the command ends.
         """
         superseded = self._superseded.get(zid)
@@ -515,7 +517,6 @@ class Reconciler:
         session = self._session
         if session is None or (state := session.zones.get(zid)) is None:
             return None
-        self._settle(zid)
         if state == _REASSERTING:
             return OnThenOff(session.confirmation) if off else None
         if state == _DONE:
@@ -552,6 +553,19 @@ class Reconciler:
                 return
         if (entity := self._entities.get(zid)) is not None:
             entity.apply_report(kept)
+
+    @callback
+    def command_sending(self, zid: int) -> None:
+        """A SetZoneProperties of an HA command for zid is about to be written.
+
+        From here on the hub may have it, so the zone is settled. Not when
+        the command is issued: one that writes nothing (it fails first, or
+        its off waits for a re-assert's confirmation that a drop ends)
+        leaves the zone to the verdict that judged it. Not on the reply
+        either: the hub may act on a command whose reply is lost.
+        """
+        if (session := self._session) is not None and zid in session.zones:
+            self._settle(zid)
 
     def _settle(self, zid: int) -> None:
         """HA has settled zone zid in this unreconciled session."""
