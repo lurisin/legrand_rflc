@@ -2582,6 +2582,51 @@ def _is_hall_off(message: dict[str, Any]) -> bool:
     )
 
 
+@pytest.mark.parametrize("command", ["lost", "reached"])
+async def test_on_cut_off_by_a_drop_keeps_a_later_wall_off(
+    hass: HomeAssistant, emulated_setup: EmulatedIntegration, command: str
+) -> None:
+    """An on for the held hall fails, the session drops, then a wall off.
+
+    The on never reaches the hub, or reaches it with its reply and its
+    broadcast lost: HA cannot tell which. Its zone was settled when it was
+    written, so the next session judges it against the dropped one and
+    keeps the off made at the wall during the outage. Settling only on the
+    reply would re-assert it, and turn the lamp back on.
+    """
+    emulated = emulated_setup
+    emulator = emulated.emulator
+    hall = emulator.zones[SWITCH_ON]
+    await _first_session(emulated)
+    with patch.object(reconcile_module, "VERDICT_CAP", MEDIUM_CAP):
+        await _reconnect_after(emulated, emulator.reboot)  # R3 pending
+        await _wait_zones(emulated, {SWITCH_ON: HELD, DIMMER_ON: HELD})
+        if command == "lost":
+            with (
+                _lose_set_zone(emulated, SWITCH_ON),
+                pytest.raises(HomeAssistantError),
+            ):
+                await _call_light(hass, SERVICE_TURN_ON, emulated.entity_id(SWITCH_ON))
+        else:
+            rule = emulator.drop_replies(
+                lambda _conn, request: request.get("Service") == "SetZoneProperties"
+                and request.get("ZID") == SWITCH_ON
+            )
+            with (
+                _broadcast_for(emulator, SWITCH_ON, None),
+                pytest.raises(HomeAssistantError),
+            ):
+                await _call_light(hass, SERVICE_TURN_ON, emulated.entity_id(SWITCH_ON))
+            rule.active = False
+        connection = await _outage(emulated, {SWITCH_ON: {"power": False}})
+        await emulator.minute()
+        await _wait_reconciled(emulated, 3)
+
+    assert _zone_writes(emulated, connection, SWITCH_ON) == []
+    assert not hall.lamp_on
+    assert emulated.state(SWITCH_ON) == STATE_OFF
+
+
 @pytest.mark.parametrize("how", ["send_raises", "send_returns_after_drop"])
 async def test_off_cut_off_after_its_write_settles_the_zone(
     hass: HomeAssistant, emulated_setup: EmulatedIntegration, how: str
