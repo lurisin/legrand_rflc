@@ -381,9 +381,11 @@ class Reconciler:
         a later firstSystemTime is only the first sync, which can be long
         after a boot without internet. So the first estimate is kept.
         """
-        if self._restart.boot_estimate is None:
-            if (estimate := self._boot_estimate(marker)) is not None:
-                self._set_restart(boot_estimate=estimate)
+        if (
+            self._restart.boot_estimate is None
+            and (estimate := self._boot_estimate(marker)) is not None
+        ):
+            self._set_restart(boot_estimate=estimate)
 
     # ---- light entities ----
 

@@ -4,11 +4,14 @@
 # Modifications: redact key material (Keys property, challenge responses)
 #   from log output; add compose_trigger_ramp_all;
 #   add NotConnectedError: _Sender.send() raises it when not connected
-#   instead of logging a warning and returning;
+#   instead of logging a warning and returning (the unsent message is
+#   logged at DEBUG);
 #   Emitter.handle_send() raises it before registering anything, removes its
-#   reply handler if send() raises, and returns a cancel() callable;
+#   reply handler if send() raises, and returns a cancel() callable: the
+#   new _EventEmitter._Once.cancel(), which unregisters the handler;
 #   Connector.loop drops the pending reply handlers (ID:<n>, n >= 1) when a
-#   connection ends, without calling them, before EVENT_DISCONNECTED;
+#   connection ends, with the new Emitter._drop_replies(), without calling
+#   them, before EVENT_DISCONNECTED;
 #   Connector.loop resets the authenticated flag when a connection ends,
 #   without emitting EVENT_UNAUTHENTICATED;
 #   _EventEmitter._emit logs an Exception raised by a handler and goes on

@@ -195,9 +195,9 @@ class _Switch(LightEntity):
 
         No RampRate, as in every plain command: the hub then sets the
         zone's RampRate to 50 (Sources/Socket_Task.c:6370-6372), rewriting
-        the zone's flash sector if the stored rate differed (Sources/
-        Zones.c:316-345). The hub does not report RampRate, so it cannot be
-        sent back.
+        the flash sector that holds every zone's record if the stored rate
+        differed (Sources/Zones.c:310-345). The hub does not report
+        RampRate, so it cannot be sent back.
         """
         return self._hub.compose_set_zone_properties(
             self._zid, **self._on_properties()
