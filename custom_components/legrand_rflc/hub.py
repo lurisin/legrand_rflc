@@ -15,14 +15,16 @@
 #   Connector.loop resets the authenticated flag when a connection ends,
 #   without emitting EVENT_UNAUTHENTICATED;
 #   _EventEmitter._emit logs an Exception raised by a handler and goes on
-#   with the next handler (BaseException, such as _Result, still
+#   with the next handler (an OSError at WARNING without a traceback, any
+#   other Exception with one; BaseException, such as _Result, still
 #   propagates), so a failing handler no longer ends loop();
 #   Connector.loop emits EVENT_CONNECTED inside the try whose finally emits
 #   EVENT_DISCONNECTED;
 #   Connector.loop catches TimeoutError before OSError (it is a subclass),
 #   logs it as a read timeout or an authentication timeout (a socket
-#   ETIMEDOUT, which has an errno, as an OSError), and logs connect errors
-#   with host and port;
+#   ETIMEDOUT, which has an errno, as an OSError), removes the unreachable
+#   except asyncio.TimeoutError branch, and logs connect errors with host
+#   and port;
 #   correct the AppContextId comment;
 #   Receiver.unwrap logs and ignores a frame whose JSON is not an object
 #   (the [SETKEY] padding decodes as an integer, and receive() raised
