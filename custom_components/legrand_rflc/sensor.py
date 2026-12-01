@@ -320,6 +320,9 @@ class _LastRestartSensor(_HubSensor):
             ),
             "reasserted_zones": info.reasserted_zones,
             "failed_reasserts": info.failed_reasserts,
+            # True: the verdict (and its re-asserts) used the state saved
+            # before an HA restart or an entry reload.
+            "from_saved_state": info.from_saved_state,
         }
 
 

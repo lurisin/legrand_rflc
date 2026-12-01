@@ -20,6 +20,7 @@ from homeassistant.helpers.typing import ConfigType
 from .const import DOMAIN, LegrandRFLCConfigEntry, LegrandRFLCData
 from .hub import Authenticator, Connector, Hub
 from .reconcile import Reconciler
+from .saved_state import StateStore
 from .services import async_setup_services
 
 _LOGGER: Final = logging.getLogger(__name__)
@@ -60,9 +61,13 @@ async def async_setup_entry(
             f"Authentication failed for LC7001 hub at {host}"
         ) from err
 
+    # What HA showed and knew of the hub before an HA restart or a reload.
+    store = StateStore(hass, entry.entry_id)
+    saved = await store.async_load(host)
+
     hub = Hub(host, **kwargs)
     # Before hub.loop() starts, so that no authentication is missed.
-    reconciler = Reconciler(hass, entry, hub)
+    reconciler = Reconciler(hass, entry, hub, saved=saved, store=store)
     entry.async_on_unload(reconciler.async_shutdown)
     entry.runtime_data = LegrandRFLCData(hub=hub, reconciler=reconciler)
 
@@ -104,7 +109,10 @@ async def async_setup_entry(
         nonlocal platforms_setup
         if not platforms_setup:
             platforms_setup = True
-            await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+            try:
+                await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+            finally:
+                reconciler.platforms_forwarded()
 
     async def on_unauthenticated(*_args: object) -> None:
         entry.async_start_reauth(hass)
@@ -142,4 +150,13 @@ async def async_unload_entry(
     """Unload a config entry."""
     hub = entry.runtime_data.hub
     await hub.cancel()
+    # Written now: a delayed write must not land after a reload's load.
+    await entry.runtime_data.reconciler.async_flush()
     return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+
+
+async def async_remove_entry(
+    hass: HomeAssistant, entry: LegrandRFLCConfigEntry
+) -> None:
+    """Delete the saved light states of a removed config entry."""
+    await StateStore.async_remove(hass, entry.entry_id)
