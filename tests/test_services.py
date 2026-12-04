@@ -12,12 +12,12 @@ from homeassistant.const import CONF_HOST, CONF_MAC, STATE_OFF, STATE_ON
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.setup import async_setup_component
-from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.legrand_rflc.const import DOMAIN
 from custom_components.legrand_rflc.hub import NotConnectedError
 
 from .conftest import NO_REPLY, MockHub, async_setup_with_hub, make_zone
+from .ha_test_helpers import MockConfigEntry
 
 SERVICES_PATCH = "custom_components.legrand_rflc.services"
 

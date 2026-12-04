@@ -147,7 +147,7 @@ Click **Submit**. The integration will test the connection. If everything works,
 Go to **Settings** → **Devices & Services** → **Legrand RF Lighting Control**. You should see:
 
 - **1 hub device** ("Whole House Lighting Controller") with diagnostic sensors
-- **1 device per light zone** — each with a light entity you can control
+- **1 device per light zone** — each with a light entity you can control, and connected via the hub: its device page shows "Connected via Whole House Lighting Controller" (or the name you gave the hub device)
 
 All your lights are now available in dashboards, automations, and scripts.
 
@@ -352,6 +352,12 @@ The Marketplace (or HACS) will notify you when a new version is available. Click
 ### Manual
 
 Download the new version, replace all files in `custom_components/legrand_rflc/`, and restart Home Assistant.
+
+### Version 1.3.1
+
+Fixes the `via_device` deprecation (renaming a light from the UI no longer leaves it without state; required before HA 2027.8).
+
+With 1.3.0 on Home Assistant 2026.9 or newer, the log warned that the integration "calls `device_registry.async_get_or_create` with a deprecated `via_device` parameter", and a light whose entity ID was changed from the UI had no state until the integration was reloaded. Each light's device is now linked to the hub by the hub's device ID, as Home Assistant 2026.8 and newer expect; on older versions the link is made as before. The update keeps every device and light as they are, with their names, areas and labels: there is nothing to do after it.
 
 ---
 

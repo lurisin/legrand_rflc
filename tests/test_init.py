@@ -8,12 +8,12 @@ import pytest
 from homeassistant.const import CONF_HOST, CONF_MAC
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryNotReady
-from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.legrand_rflc.const import DOMAIN, LegrandRFLCData
 from custom_components.legrand_rflc.hub import Authenticator
 
 from .conftest import INIT_PATCH, MockHub, async_setup_with_hub
+from .ha_test_helpers import MockConfigEntry
 
 
 async def test_setup_entry_success(

@@ -20,7 +20,6 @@ from homeassistant.const import (
 )
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
-from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.legrand_rflc import diagnostics as diagnostics_module
 from custom_components.legrand_rflc import light as light_module
@@ -40,6 +39,7 @@ from custom_components.legrand_rflc.hub import (
     Receiver,
 )
 
+from .ha_test_helpers import MockConfigEntry
 from .lc7001_emulator import (
     DIMMER,
     HOST as EMULATED_HOST,

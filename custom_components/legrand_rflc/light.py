@@ -15,6 +15,7 @@ from homeassistant.components.light import (
     LightEntity,
     LightEntityFeature,
 )
+from homeassistant.const import MAJOR_VERSION, MINOR_VERSION
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
@@ -28,6 +29,15 @@ from .saved_state import SavedZone
 _LOGGER: Final = logging.getLogger(__name__)
 
 PARALLEL_UPDATES: Final = 1
+
+# How a zone device names the hub it is connected via. Home Assistant 2026.8
+# added DeviceInfo's via_device_id, the hub's device registry id, and
+# deprecated via_device, the hub's identifier: from 2026.9 via_device is
+# reported, and the report raises when core adds the entity (a light renamed
+# from the UI); it stops working in 2027.8. Before 2026.8 only via_device
+# exists. Chosen by version: DeviceInfo is a TypedDict until 2026.10 and a
+# dataclass from 2026.11, so a check of the class itself is not reliable.
+_HAS_VIA_DEVICE_ID: Final = (MAJOR_VERSION, MINOR_VERSION) >= (2026, 8)
 
 
 def _retrieve(future: asyncio.Future) -> None:
@@ -45,11 +55,19 @@ class _Switch(LightEntity):
     _attr_translation_key = "switch"
 
     def __init__(
-        self, hub: Hub, reconciler: Reconciler, zid: int, properties: Mapping
+        self,
+        hub: Hub,
+        reconciler: Reconciler,
+        zid: int,
+        properties: Mapping,
+        *,
+        hub_device_id: str | None = None,
     ) -> None:
         self._hub = hub
         self._reconciler = reconciler
         self._zid = zid
+        # Kept here: an entity_id change from the UI re-adds this object.
+        self._hub_device_id = hub_device_id
         self._zone_name: str = properties[hub.NAME]
         self._attr_is_on: bool = properties[hub.POWER]
         self._device_type: str = properties[hub.DEVICE_TYPE]
@@ -70,14 +88,19 @@ class _Switch(LightEntity):
 
     @property
     def device_info(self) -> DeviceInfo:
-        """Return device info for this zone."""
-        return DeviceInfo(
-            identifiers={(DOMAIN, self._attr_unique_id)},
-            manufacturer="Legrand",
-            model="LC7001",
-            name=self._zone_name,
-            via_device=(DOMAIN, self._hub.host()),
-        )
+        """Return device info for this zone: a device connected via the hub."""
+        info: dict[str, Any] = {
+            "identifiers": {(DOMAIN, self._attr_unique_id)},
+            "manufacturer": "Legrand",
+            "model": "LC7001",
+            "name": self._zone_name,
+        }
+        if not _HAS_VIA_DEVICE_ID:
+            info["via_device"] = (DOMAIN, self._hub.host())
+        elif self._hub_device_id is not None:
+            # Never None: None would remove the link of an existing device.
+            info["via_device_id"] = self._hub_device_id
+        return DeviceInfo(**info)
 
     async def async_added_to_hass(self) -> None:
         """Subscribe to hub events when entity is added."""
@@ -482,9 +505,17 @@ class _Dimmer(_Switch):
         return _Dimmer._quantize(_Dimmer._normalize(value, _Dimmer.HA), _Dimmer.US)
 
     def __init__(
-        self, hub: Hub, reconciler: Reconciler, zid: int, properties: Mapping
+        self,
+        hub: Hub,
+        reconciler: Reconciler,
+        zid: int,
+        properties: Mapping,
+        *,
+        hub_device_id: str | None = None,
     ) -> None:
-        super().__init__(hub, reconciler, zid, properties)
+        super().__init__(
+            hub, reconciler, zid, properties, hub_device_id=hub_device_id
+        )
         self._attr_brightness: int = self._to_ha(properties[hub.POWER_LEVEL])
         # The hub's own PowerLevel (1-100) of the last frame that showed the
         # zone on: what a re-assert sends. Never derived from brightness,
@@ -582,6 +613,7 @@ async def async_setup_entry(
     """Set up the Legrand RFLC integration light platform."""
     hub = entry.runtime_data.hub
     reconciler = entry.runtime_data.reconciler
+    hub_device_id = entry.runtime_data.hub_device_id
     registry = er.async_get(hass)
 
     def disabled(zid: int) -> bool:
@@ -641,9 +673,13 @@ async def async_setup_entry(
         device_type: str = properties[hub.DEVICE_TYPE]
         entity: _Switch
         if device_type == hub.DIMMER:
-            entity = _Dimmer(hub, reconciler, zid, properties)
+            entity = _Dimmer(
+                hub, reconciler, zid, properties, hub_device_id=hub_device_id
+            )
         elif device_type == hub.SWITCH:
-            entity = _Switch(hub, reconciler, zid, properties)
+            entity = _Switch(
+                hub, reconciler, zid, properties, hub_device_id=hub_device_id
+            )
         else:
             return
         if not disabled(zid):

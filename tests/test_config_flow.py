@@ -15,12 +15,12 @@ from homeassistant.const import (
 )
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
-from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.legrand_rflc.const import DOMAIN
 from custom_components.legrand_rflc.hub import Authenticator
 
 from .conftest import MOCK_HOST, MOCK_KEY_HEX, MOCK_MAC
+from .ha_test_helpers import MockConfigEntry
 
 PATCH = "custom_components.legrand_rflc.config_flow"
 
