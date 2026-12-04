@@ -70,6 +70,10 @@ from .lc7001_emulator import (
 RECONCILE_LOGGER = "custom_components.legrand_rflc.reconcile"
 SAVED_LOGGER = "custom_components.legrand_rflc.saved_state"
 
+# The real store file I/O class (HA 2026.11 and later), taken before any test
+# harness patches it.
+_REAL_FILE_STORE_IO: Any = getattr(storage, "_FileStoreIO", None)
+
 SWITCH_ON = 0
 DIMMER_ON = 1
 DIMMER_OFF = 2
@@ -1154,6 +1158,20 @@ async def test_a_corrupt_store_file_behaves_as_before(
     (tmp_path / ".storage" / _key(emulated)).write_text('{"version": 1, "da')
 
     class FileStore(storage.Store):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            if _REAL_FILE_STORE_IO is not None:
+                # From HA 2026.11 the test harness mocks the file I/O
+                # instead of _async_load: put the real I/O back.
+                mocked = self._io
+                self._io = _REAL_FILE_STORE_IO(
+                    self.hass,
+                    self.key,
+                    self.path,
+                    mocked._private,
+                    mocked._atomic_writes,
+                )
+
         async def _async_load(self) -> Any:
             try:
                 return await self._async_load_data()

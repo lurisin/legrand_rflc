@@ -9,7 +9,6 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from homeassistant.const import CONF_AUTHENTICATION, CONF_HOST, CONF_MAC
 from homeassistant.core import HomeAssistant
-from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.legrand_rflc.const import DOMAIN, LegrandRFLCData
 from custom_components.legrand_rflc.diagnostics import (
@@ -18,6 +17,7 @@ from custom_components.legrand_rflc.diagnostics import (
 from custom_components.legrand_rflc.reconcile import Reconciler
 
 from .conftest import MOCK_HOST, MOCK_KEY_HEX, MOCK_MAC, MockHub, make_zone
+from .ha_test_helpers import MockConfigEntry
 
 # The restart info before any reconnection.
 NO_RESTART_INFO = {

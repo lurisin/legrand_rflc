@@ -28,11 +28,12 @@ from homeassistant.const import (
 )
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
-from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.legrand_rflc import light
 from custom_components.legrand_rflc.const import DOMAIN, LegrandRFLCData
 from custom_components.legrand_rflc.hub import Composer
+
+from .ha_test_helpers import MockConfigEntry
 
 LIGHT_PATCH = "custom_components.legrand_rflc.light"
 
