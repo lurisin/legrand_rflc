@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import inspect
 import logging
 from collections.abc import Iterator
 from typing import Any
@@ -24,6 +25,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import frame
 from homeassistant.helpers import label_registry as lr
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.typing import UNDEFINED
@@ -53,6 +55,15 @@ def _device_registry_reports() -> Iterator[Mock]:
 
 def _reported(spy: Mock) -> list[str]:
     return [str(call.args[0]) for call in spy.call_args_list]
+
+
+def _forget_reported_call_sites() -> None:
+    """Let HA log again a deprecated call it already logged in this test.
+
+    HA logs a custom integration's deprecated call once per call site (file
+    and line) and run; the harness forgets them only after each test.
+    """
+    frame._REPORTED_INTEGRATIONS.clear()
 
 
 def _device_problems(caplog: pytest.LogCaptureFixture) -> list[str]:
@@ -208,6 +219,12 @@ async def test_each_zone_device_is_connected_via_the_hub(
         assert registry_entry.device_id == device.id
 
 
+def test_the_version_check_matches_this_home_assistant() -> None:
+    """via_device_id is chosen exactly when the device registry accepts it."""
+    parameters = inspect.signature(dr.DeviceRegistry.async_get_or_create).parameters
+    assert light_module._HAS_VIA_DEVICE_ID is ("via_device_id" in parameters)
+
+
 @pytest.mark.parametrize(
     ("has_via_device_id", "hub_device_id", "link"),
     [
@@ -313,6 +330,7 @@ async def test_a_reload_and_a_restart_keep_the_devices(
     before = _snapshot(hass, entry_id)
     _assert_connected_via_the_hub(hass, entry_id)
     restarter = Restarter(hass, emulated)
+    _forget_reported_call_sites()
 
     with _device_registry_reports() as reports:
         with patch(f"{INIT_PATCH}.Hub", restarter._make_hub):
@@ -360,6 +378,7 @@ async def test_the_devices_of_1_3_0_are_kept(
     before = _snapshot(hass, entry_id)
     assert len(before["devices"]) == 1 + len(emulated.emulator.zones)
     caplog.clear()
+    _forget_reported_call_sites()
 
     # HA starts with this version.
     with _device_registry_reports() as reports:
