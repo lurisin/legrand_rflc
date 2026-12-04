@@ -62,6 +62,8 @@ class LegrandRFLCData:
 
     hub: Hub
     reconciler: Reconciler
+    # The hub's device registry id: each zone device is connected via it.
+    hub_device_id: str | None = None
 
 
 type LegrandRFLCConfigEntry = ConfigEntry[LegrandRFLCData]

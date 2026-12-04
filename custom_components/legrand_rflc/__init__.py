@@ -69,7 +69,6 @@ async def async_setup_entry(
     # Before hub.loop() starts, so that no authentication is missed.
     reconciler = Reconciler(hass, entry, hub, saved=saved, store=store)
     entry.async_on_unload(reconciler.async_shutdown)
-    entry.runtime_data = LegrandRFLCData(hub=hub, reconciler=reconciler)
 
     # Register the hub device.
     mac_raw: str = data.get(CONF_MAC, "")
@@ -102,6 +101,12 @@ async def async_setup_entry(
                 c for c in hub_device.connections if c not in stale
             },
         )
+
+    # With the hub device's id, which the zone devices are connected via.
+    # Before the platforms are set up, from on_authenticated.
+    entry.runtime_data = LegrandRFLCData(
+        hub=hub, reconciler=reconciler, hub_device_id=hub_device.id
+    )
 
     platforms_setup = False
 
